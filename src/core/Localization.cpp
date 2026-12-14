@@ -21,8 +21,6 @@ constexpr Entry kStrings[] = {
     /* NoData           */ { L"нет данных", L"no data" },
     /* ChargingSuffix   */ { L" (заряжается)", L" (charging)" },
     /* Voltage          */ { L"Напряжение: ~", L"Voltage: ~" },
-    /* EstimatedTime    */ { L"Осталось: ", L"Time left: " },
-    /* EstimatedToFull  */ { L"До полного заряда: ", L"Time to full: " },
     /* Theme            */ { L"Тема", L"Theme" },
     /* ThemeGlass       */ { L"Матовая", L"Matte" },
     /* ThemeDark        */ { L"Тёмная", L"Dark" },
@@ -32,11 +30,12 @@ constexpr Entry kStrings[] = {
     /* CloseWidget      */ { L"Закрыть виджет", L"Close widget" },
     /* SubSearching     */ { L"Поиск устройства…", L"Searching for device…" },
     /* SubConnected     */ { L"Подключено", L"Connected" },
+    /* SubLastKnown     */ { L"Последнее показание", L"Last known reading" },
     /* SubCharging      */ { L"⚡ Зарядка", L"⚡ Charging" },
+    /* EstimatedDischarge */ { L"До разряда · ", L"Until empty · " },
+    /* EstimatedFullCharge */ { L"До полного заряда · ", L"Until full · " },
     /* HoursShort       */ { L"ч", L"h" },
     /* MinutesShort     */ { L"м", L"m" },
-    /* LeftPrefix       */ { L"Осталось ", L"" },
-    /* LeftSuffix       */ { L"", L" left" },
     /* DumpTitle        */ { L"Диагностика HID", L"HID diagnostics" },
     /* DumpSaved        */ { L"Файл диагностики сохранён:\n%ls\n\nОтправьте его разработчику.",
                             L"Diagnostics file saved to:\n%ls\n\nPlease send it to the developer." },
@@ -170,25 +169,6 @@ std::wstring FormatCount(int count, Str one, Str few, Str many) {
     return buffer;
 }
 
-std::wstring ShortDuration(int minutes) {
-    std::wstring text = L"~";
-    const int hours = minutes / 60;
-    if (hours > 0) {
-        text += std::to_wstring(hours);
-        text += L10n::Get(Str::HoursShort);
-        const int rest = minutes % 60;
-        if (rest > 0) {
-            text += L" ";
-            text += std::to_wstring(rest);
-            text += L10n::Get(Str::MinutesShort);
-        }
-    } else {
-        text += std::to_wstring(minutes % 60);
-        text += L10n::Get(Str::MinutesShort);
-    }
-    return text;
-}
-
 }  // namespace
 
 void L10n::Init() {
@@ -212,23 +192,14 @@ const wchar_t* L10n::LocaleName() {
     return (g_lang == Lang::Ru) ? L"ru-RU" : L"en-US";
 }
 
-std::wstring L10n::Remaining(int minutes) {
-    if (minutes <= 0) return {};
-    return ShortDuration(minutes);
-}
-
-std::wstring L10n::RemainingShort(int minutes) {
-    if (minutes <= 0) return {};
-    return std::wstring(Get(Str::LeftPrefix)) + ShortDuration(minutes) + Get(Str::LeftSuffix);
-}
-
-std::wstring L10n::ChargingRemaining(int minutes) {
-    std::wstring text = Get(Str::SubCharging);
-    if (minutes > 0) {
-        text += L" • ";
-        text += ShortDuration(minutes);
+std::wstring L10n::ApproximateDuration(int minutes) {
+    std::wstring text = L"~";
+    if (minutes >= 60) {
+        text += std::to_wstring(minutes / 60) + Get(Str::HoursShort);
+        if (minutes % 60 == 0) return text;
+        text += L" ";
     }
-    return text;
+    return text + std::to_wstring(minutes % 60) + Get(Str::MinutesShort);
 }
 
 std::wstring L10n::Ago(std::int64_t seconds) {

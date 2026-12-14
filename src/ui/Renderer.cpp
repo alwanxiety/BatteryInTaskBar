@@ -271,14 +271,14 @@ void Renderer::DrawMouseCard(const D2D1_RECT_F& card, const DeviceTelemetry& tel
         m_brushTextPrimary.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
     std::wstring subStr;
-    if (hasLevel && telemetry.estimatedMinutes > 0) {
-        subStr = telemetry.isCharging ? L10n::ChargingRemaining(telemetry.estimatedMinutes)
-                                      : L10n::RemainingShort(telemetry.estimatedMinutes);
-    } else if (!hasData) {
+    if (!hasData) {
         subStr = L10n::Get(Str::SubSearching);
+    } else if (telemetry.isCharging) {
+        subStr = L10n::Get(Str::SubCharging);
+    } else if (telemetry.lastKnownLevel) {
+        subStr = L10n::Get(Str::SubLastKnown);
     } else {
-        subStr = telemetry.isCharging ? L10n::Get(Str::SubCharging)
-                                      : (hasLevel ? L10n::Get(Str::SubConnected) : L"---");
+        subStr = L10n::Get(Str::SubConnected);
     }
     // Маркер «заряд не менялся» переносим на вторую строку: в первой он
     // отбирал место у имени модели.

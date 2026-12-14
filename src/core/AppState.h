@@ -12,10 +12,17 @@
 struct DeviceTelemetry {
     // Пустое имя — модель неизвестна; подпись подставляет UI на языке системы.
     std::wstring deviceName;
+    std::wstring sourceId;
     int batteryLevel = -1;
     bool isCharging = false;
+    // Провайдер может вернуть сохранённый процент и свежий статус питания.
+    bool levelFromCache = false;
+    std::uint64_t cachedLevelUnixMs = 0;
+    bool chargingFromCache = false;
+    bool lastKnownLevel = false;
     int estimatedMinutes = -1;
     int voltageMv = -1;      // -1 = напряжение неизвестно (устройство его не сообщает)
+    std::uint16_t hidppBatteryFeature = 0;
     // Был ли хотя бы один успешный опрос. Отличает «данных ещё нет» от «устройство уснуло»:
     // во втором случае показываем последний известный заряд, а не «СПИТ».
     bool hasData = false;
@@ -72,36 +79,51 @@ struct AirPodsTelemetry {
 
 class AppState {
 public:
+    static constexpr std::uint64_t kReadingTtlMs = 2 * 60 * 1000;
+
     static AppState& Instance() {
         static AppState s_instance;
         return s_instance;
     }
 
     /// @return true, если снимок изменился (значит, UI нужно перерисовать)
-    bool UpdateTelemetry(const DeviceTelemetry& data) {
+    bool UpdateTelemetry(const DeviceTelemetry& data, std::uint64_t now = NowUnixMs()) {
         std::unique_lock lock(m_mutex);
         DeviceTelemetry next = data;
-        const bool valueChanged = !m_haveLevelState ||
-                                  next.deviceName != m_telemetry.deviceName ||
-                                  next.batteryLevel != m_telemetry.batteryLevel ||
-                                  next.isCharging != m_telemetry.isCharging;
-        if (valueChanged) {
-            m_haveLevelState = true;
-            m_levelChangedAtUnixMs = NowUnixMs();
+        const auto previous = DisplayTelemetry(now);
+        const bool sameSource = next.sourceId == m_telemetry.sourceId;
+        if (sameSource && next.deviceName.empty()) {
+            next.deviceName = m_telemetry.deviceName;
         }
-        next.levelStale = ComputeLevelStale(next);
-        if (m_telemetry == next) return false;
-        m_telemetry = next;
-        return true;
+        if (sameSource && next.levelFromCache && next.batteryLevel < 0) {
+            next.batteryLevel = m_telemetry.batteryLevel;
+        }
+        if (!sameSource) {
+            m_lastSuccessUnixMs = 0;
+            m_lastChargingUnixMs = 0;
+            m_levelChangedAtUnixMs = 0;
+            m_levelConfirmed = false;
+        }
+        if (!next.levelFromCache && next.batteryLevel >= 0) {
+            if (m_levelChangedAtUnixMs == 0 || next.batteryLevel != m_telemetry.batteryLevel ||
+                (!m_telemetry.deviceName.empty() && next.deviceName != m_telemetry.deviceName)) {
+                m_levelChangedAtUnixMs = now;
+            }
+            m_lastSuccessUnixMs = now;
+            m_levelConfirmed = true;
+        } else if (m_lastSuccessUnixMs == 0) {
+            m_lastSuccessUnixMs = next.cachedLevelUnixMs;
+        }
+        if (!next.chargingFromCache) {
+            m_lastChargingUnixMs = next.isCharging ? now : 0;
+        }
+        m_telemetry = std::move(next);
+        return previous != DisplayTelemetry(now);
     }
 
-    [[nodiscard]] DeviceTelemetry GetTelemetry() const {
+    [[nodiscard]] DeviceTelemetry GetTelemetry(std::uint64_t now = NowUnixMs()) const {
         std::shared_lock lock(m_mutex);
-        DeviceTelemetry telemetry = m_telemetry;
-        // Время могло пройти без нового опроса (мышь спит) — пересчитываем
-        // на лету, чтобы меню и отчёт видели актуальный признак.
-        telemetry.levelStale = ComputeLevelStale(telemetry);
-        return telemetry;
+        return DisplayTelemetry(now);
     }
 
     /// Восстановить показания из кэша вместе с исходной меткой времени.
@@ -112,8 +134,12 @@ public:
         m_telemetry = data;
         m_lastSuccessUnixMs = lastSuccessUnixMs;
         m_levelChangedAtUnixMs = levelChangedAtUnixMs;
-        m_haveLevelState = levelChangedAtUnixMs != 0;
-        m_telemetry.levelStale = ComputeLevelStale(m_telemetry);
+        m_lastChargingUnixMs = 0;
+        m_levelConfirmed = false;
+    }
+
+    void ClearTelemetry() {
+        RestoreTelemetry({}, 0);
     }
 
     /// Когда заряд последний раз реально менялся (мс от epoch), 0 — неизвестно.
@@ -136,18 +162,7 @@ public:
         return m_fullscreenApp.load(std::memory_order_relaxed);
     }
 
-    /// Отметить успешный опрос устройства. Время хранится отдельно от телеметрии,
-    /// чтобы обновление метки не считалось изменением данных (иначе плитка
-    /// перерисовывалась бы на каждом опросе).
-    /// @return момент опроса в мс от epoch.
-    std::uint64_t MarkPollSuccess() {
-        const std::uint64_t now = NowUnixMs();
-        std::unique_lock lock(m_mutex);
-        m_lastSuccessUnixMs = now;
-        return now;
-    }
-
-    /// Момент последнего успешного опроса (мс от epoch), 0 — данных ещё не было.
+    /// Момент последнего измерения процента (мс от epoch).
     [[nodiscard]] std::uint64_t LastSuccessUnixMs() const {
         std::shared_lock lock(m_mutex);
         return m_lastSuccessUnixMs;
@@ -236,21 +251,39 @@ private:
                 std::chrono::system_clock::now().time_since_epoch()).count());
     }
 
-    /// Вызывается под захваченным m_mutex.
-    [[nodiscard]] bool ComputeLevelStale(const DeviceTelemetry& data) const {
-        if (!data.hasData || data.batteryLevel < 0 || data.isCharging) return false;
-        if (m_levelChangedAtUnixMs == 0) return false;
-        const std::uint64_t now = NowUnixMs();
-        return now >= m_levelChangedAtUnixMs &&
-               now - m_levelChangedAtUnixMs >= kLevelStaleAfterMs;
+    [[nodiscard]] DeviceTelemetry DisplayTelemetry(std::uint64_t now) const {
+        const auto recent = [now](std::uint64_t seen) {
+            return seen != 0 && now >= seen && now - seen < kReadingTtlMs;
+        };
+        auto data = m_telemetry;
+        data.estimatedMinutes = -1;
+        data.isCharging = data.isCharging && recent(m_lastChargingUnixMs);
+        data.lastKnownLevel = data.hasData && data.batteryLevel >= 0 &&
+                              (!m_levelConfirmed || data.levelFromCache || !recent(m_lastSuccessUnixMs));
+        data.levelStale = data.hasData && data.batteryLevel >= 0 && !data.lastKnownLevel &&
+                          !data.isCharging && m_levelChangedAtUnixMs != 0 &&
+                          now >= m_levelChangedAtUnixMs &&
+                          now - m_levelChangedAtUnixMs >= kLevelStaleAfterMs;
+        if (data.hasData && data.batteryLevel >= 0 && data.batteryLevel <= 100 &&
+            !data.lastKnownLevel && !data.levelStale && !data.chargingFromCache &&
+            data.isCharging == m_telemetry.isCharging) {
+            // Единая ориентировочная оценка из предыдущих версий.
+            constexpr int kDischargeMinutesPerPercent = 57;
+            constexpr int kChargeMinutesPerTwoPercent = 3;
+            data.estimatedMinutes = data.isCharging
+                ? ((100 - data.batteryLevel) * kChargeMinutesPerTwoPercent + 1) / 2
+                : data.batteryLevel * kDischargeMinutesPerPercent;
+        }
+        return data;
     }
 
     mutable std::shared_mutex m_mutex;
     DeviceTelemetry m_telemetry;
     AirPodsTelemetry m_airPods;
     std::uint64_t m_lastSuccessUnixMs{ 0 };
+    std::uint64_t m_lastChargingUnixMs{ 0 };
     std::uint64_t m_levelChangedAtUnixMs{ 0 };
-    bool m_haveLevelState{ false };
+    bool m_levelConfirmed{ false };
     PollTrace m_pollTrace;
     std::atomic<bool> m_forceRescan{ false };
     std::atomic<bool> m_fullscreenApp{ false };

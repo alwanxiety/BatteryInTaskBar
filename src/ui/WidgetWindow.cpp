@@ -947,8 +947,8 @@ void WidgetWindow::UpdatePulseAmount(ULONGLONG now) {
     m_pulseAmount = 1.0f - static_cast<float>(faded) / static_cast<float>(kPulseFadeMs);
 }
 
-void WidgetWindow::NotifyTelemetryChanged() const noexcept {
-    if (m_hwnd && IsWindow(m_hwnd)) PostMessageW(m_hwnd, WM_APP_TELEMETRY, 0, 0);
+void WidgetWindow::NotifyTelemetryChanged(HWND window) noexcept {
+    if (window && IsWindow(window)) PostMessageW(window, WM_APP_TELEMETRY, 0, 0);
 }
 
 LRESULT CALLBACK WidgetWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1068,6 +1068,12 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             // уже поставлен в очередь отрисовки.
             if (m_pulseAmount <= 0.0f) UpdateAnimationTimer(false);
         } else if (wParam == TIMER_CHECK) {
+            const auto mouse = AppState::Instance().GetTelemetry();
+            if (mouse.isCharging != m_paintedMouseCharging ||
+                mouse.lastKnownLevel != m_paintedMouseLastKnown ||
+                mouse.levelStale != m_paintedMouseLevelStale) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             // Страховочный опрос раз в 500 мс: событие переднего плана могло не дойти.
             const bool fullscreen = IsFullscreenAppActive();
             SetFullscreenState(fullscreen);
@@ -1193,6 +1199,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_POWERBROADCAST:
         if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
             AppState::Instance().RequestRescan();
+            AppState::Instance().RequestAirPodsScan();
             return TRUE;
         }
         break;
@@ -1272,7 +1279,11 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
-        m_renderer.Render(hwnd, AppState::Instance().GetTelemetry(), m_theme, m_isDarkTheme,
+        const auto mouse = AppState::Instance().GetTelemetry();
+        m_paintedMouseCharging = mouse.isCharging;
+        m_paintedMouseLastKnown = mouse.lastKnownLevel;
+        m_paintedMouseLevelStale = mouse.levelStale;
+        m_renderer.Render(hwnd, mouse, m_theme, m_isDarkTheme,
                           m_hoverProgress, m_animPhase, m_updateAvailable, m_pulseAmount);
         EndPaint(hwnd, &ps);
         return 0;
@@ -1340,6 +1351,7 @@ void WidgetWindow::ShowContextMenu(HWND hwnd, HMODULE hInst) {
         status.text += L10n::Get(Str::NoData);
     }
     if (telemetry.hasData && telemetry.isCharging) status.text += L10n::Get(Str::ChargingSuffix);
+    if (telemetry.lastKnownLevel) status.text += std::wstring(L" · ") + L10n::Get(Str::SubLastKnown);
     if (telemetry.hasData) {
         // Даже «свежие» данные быстро устаревают, если мышь уснула: показываем,
         // когда заряд был реально прочитан.
@@ -1361,12 +1373,11 @@ void WidgetWindow::ShowContextMenu(HWND hwnd, HMODULE hInst) {
         voltage.text = L10n::Get(Str::Voltage) + std::to_wstring(telemetry.voltageMv) + L" mV";
         items.push_back(std::move(voltage));
     }
-    if (telemetry.hasData && telemetry.estimatedMinutes > 0) {
+    if (telemetry.estimatedMinutes > 0) {
         ContextMenuItem time;
         time.kind = ContextMenuItem::Kind::Info;
-        // При зарядке это время до 100%, при разряде — до нуля: подписи разные.
-        time.text = L10n::Get(telemetry.isCharging ? Str::EstimatedToFull : Str::EstimatedTime) +
-                    L10n::Remaining(telemetry.estimatedMinutes);
+        time.text = L10n::Get(telemetry.isCharging ? Str::EstimatedFullCharge : Str::EstimatedDischarge) +
+                    L10n::ApproximateDuration(telemetry.estimatedMinutes);
         items.push_back(std::move(time));
     }
 

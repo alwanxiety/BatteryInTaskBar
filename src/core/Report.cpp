@@ -174,6 +174,7 @@ const wchar_t* FailureText(const PollAttempt& attempt) {
     case PollAttempt::Failure::Open: return L"open failed";
     case PollAttempt::Failure::NoCaps: return L"no caps";
     case PollAttempt::Failure::NoAnswer: return L"no answer";
+    case PollAttempt::Failure::DifferentDevice: return L"different device";
     case PollAttempt::Failure::None: return L"ok";
     }
     return L"?";
@@ -222,17 +223,13 @@ std::wstring TelemetryText(const DeviceTelemetry& telemetry) {
     const std::wstring voltage = (telemetry.voltageMv > 0)
                                      ? std::to_wstring(telemetry.voltageMv) + L" mV"
                                      : std::wstring(L"unknown");
-    const std::wstring estimate = (telemetry.estimatedMinutes > 0)
-                                      ? std::to_wstring(telemetry.estimatedMinutes) + L" min"
-                                      : std::wstring(L"unknown");
-
     std::wstring text;
     Append(text, L"  device: %ls\r\n",
            telemetry.deviceName.empty() ? L"(unknown)" : telemetry.deviceName.c_str());
-    Append(text, L"  level: %ls  charging: %ls  voltage: %ls  estimate: %ls  hasData: %ls  levelStale: %ls\r\n",
+    Append(text, L"  level: %ls  charging: %ls  voltage: %ls  hasData: %ls  levelStale: %ls  lastKnown: %ls\r\n",
            level.c_str(), telemetry.isCharging ? L"yes" : L"no", voltage.c_str(),
-           estimate.c_str(), telemetry.hasData ? L"yes" : L"no",
-           telemetry.levelStale ? L"yes" : L"no");
+           telemetry.hasData ? L"yes" : L"no",
+           telemetry.levelStale ? L"yes" : L"no", telemetry.lastKnownLevel ? L"yes" : L"no");
     return text;
 }
 

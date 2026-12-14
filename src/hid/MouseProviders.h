@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 #include "core/AppState.h"
+#include "hid/LogitechProtocol.h"
 
 // Провайдеры HID устройств
 struct _HIDP_CAPS;
@@ -17,7 +18,7 @@ typedef _HIDP_CAPS HIDP_CAPS;
 /// когда приложение уже ушло в полноэкранный режим. Флаг общий: опрос идёт
 /// одним потоком.
 namespace PollAbort {
-void Set(bool requested) noexcept;
+void SetCheck(bool (*shouldAbort)() noexcept) noexcept;
 [[nodiscard]] bool Requested() noexcept;
 }
 
@@ -45,28 +46,28 @@ public:
 private:
     struct ReportSizes { DWORD inputLen; DWORD outputLen; };
     struct BatteryCache {
-        uint16_t pid = 0;
+        std::wstring interfaceId;
         uint8_t deviceIndex = 0;
-        uint8_t unifiedIndex = 0;
-        uint8_t legacyIndex = 0;
-        uint8_t voltageIndex = 0;
         uint8_t nameIndex = 0;
-        enum class BatteryType : uint8_t { None, Unified, Legacy, Voltage } type = BatteryType::None;
+        std::optional<LogitechProtocol::BatteryEndpoint> battery;
+        bool percentageRequired = false;
+        std::optional<LogitechProtocol::BatteryFeature> loggedFeature;
         std::wstring name;
-        // Сглаженный уровень заряда храним как double: целочисленное округление
-        // создавало «неподвижную точку» и заряд мог навсегда застрять на одном значении.
-        double smoothedLevel = -1.0;
         // Спящая мышь молчит: повторное перечисление feature-индексов стоит
         // несколько таймаутов, поэтому после неудачи выдерживаем паузу.
         ULONGLONG retryDiscoveryTick = 0;
+        ULONGLONG lastUsedTick = 0;
+        ULONGLONG retryNameTick = 0;
+        unsigned failedQueries = 0;
     };
     std::array<BatteryCache, 16> m_cache{};
-    BatteryCache* FindCache(uint16_t pid, uint8_t devIdx) noexcept;
+    BatteryCache& FindCache(const std::wstring& interfaceId, uint8_t devIdx);
     static int VoltageToPercent(int voltageMv) noexcept;
-    bool QueryCachedOrDiscover(HANDLE hDev, const ReportSizes& sizes, uint16_t pid, uint8_t devIdx, DeviceTelemetry& outData);
+    bool QueryCachedOrDiscover(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, DeviceTelemetry& outData);
     static bool SendPacket(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint8_t featIdx, uint8_t fnId, std::span<const uint8_t> params, std::span<uint8_t, 20> outResponse) noexcept;
-    static uint8_t GetFeatureIndex(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint16_t featureId) noexcept;
-    static std::wstring QueryDeviceNameWithIndex(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint8_t fNameIdx) noexcept;
+    static std::optional<uint8_t> GetFeatureIndex(HANDLE hDev, const ReportSizes& sizes,
+                                                  uint8_t devIdx, uint16_t featureId) noexcept;
+    static std::wstring QueryDeviceNameWithIndex(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint8_t fNameIdx);
 };
 
 class RazerProvider : public IMouseProvider {
@@ -88,10 +89,12 @@ public:
 private:
     struct Cache {
         uint16_t pid = 0;
+        std::wstring sourceId;
         int level = -1;
         bool charging = false;
         std::uint8_t model = 0;
         ULONGLONG tick = 0;
+        std::uint64_t measuredAtUnixMs = 0;
     };
     Cache m_cache;
 };
@@ -121,6 +124,7 @@ private:
     // Кэш команды привязан к конкретному устройству: у разных ресиверов/мышей
     // протокол может отличаться.
     uint16_t m_devicePid = 0;
+    std::wstring m_deviceSource;
     // Не переключаем рабочую команду из-за одного таймаута: иначе можно
     // закэшировать запасную команду, которая отвечает правдоподобными 100 %.
     int m_cachedCommandFailures = 0;
@@ -128,11 +132,6 @@ private:
     int m_lastVoltage = -1;
     bool m_lastCharging = false;
     bool m_featureBadReportLogged = false;
-};
-
-class BluetoothProvider {
-public:
-    static bool Query(DeviceTelemetry& outData);
 };
 
 // Заряд, который Windows сам знает про устройство (PnP-свойство батареи).

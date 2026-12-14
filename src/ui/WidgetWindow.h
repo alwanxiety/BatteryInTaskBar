@@ -22,7 +22,8 @@ public:
     void SetFullscreenState(bool active);
     void LogForegroundWindow() const;
     void ForceRestore() const;
-    void NotifyTelemetryChanged() const noexcept;
+    [[nodiscard]] HWND Handle() const noexcept { return m_hwnd; }
+    static void NotifyTelemetryChanged(HWND window) noexcept;
 
     // --- API для второй плитки (HeadsetTile) ---
     [[nodiscard]] bool CanStartDrag() const noexcept;
@@ -159,6 +160,9 @@ private:
     // Анимация пульсации: включаем при смене состояния и гасим через минуту,
     // чтобы заряжающаяся мышка не крутила 30 кадров в секунду сутками.
     bool m_lastNeedAnim{ false };
+    bool m_paintedMouseCharging{ false };
+    bool m_paintedMouseLastKnown{ false };
+    bool m_paintedMouseLevelStale{ false };
     bool m_headsetAnimNeeded{ false };
     ULONGLONG m_animDeadline{ 0 };
 

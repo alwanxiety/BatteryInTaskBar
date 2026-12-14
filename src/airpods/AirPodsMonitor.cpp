@@ -42,10 +42,8 @@ constexpr DWORD kIdleScanPeriodMs = 120000;
 // Запасной вариант, если Windows не отдаёт состояние подключения: реклама
 // должна идти не реже полутора минут. Это старая стабильная схема без мигания.
 constexpr std::uint64_t kAdvertFallbackMs = 90000;
-// Windows иногда «залипает» в состоянии Connected (наушники уже в кейсе).
-// Полчаса без единой рекламы при живом подключении — это залипшее состояние,
-// а не нормальная работа: иначе плитка висит вечно.
-constexpr std::uint64_t kStaleConnectedMs = 30 * 60 * 1000;
+constexpr std::uint64_t kGattAfterMs = 5 * 60 * 1000;
+constexpr ULONGLONG kGattRetryMs = 60 * 1000;
 // Ограничение на карту адресов: в отчёте не нужен весь эфир.
 constexpr std::size_t kMaxAdvertRecords = 48;
 
@@ -317,6 +315,8 @@ struct AirPodsMonitor::Impl {
     std::uint64_t lastAdvertUnixMs{ 0 };
     std::uint64_t lastSuccessUnixMs{ 0 };
     std::uint64_t lastAppleAddress{ 0 };
+    std::uint64_t pairedAppleAddress{ 0 };
+    std::uint64_t batteryAddress{ 0 };
     int leftLevel{ -1 };
     int rightLevel{ -1 };
     int caseLevel{ -1 };
@@ -347,6 +347,7 @@ struct AirPodsMonitor::Impl {
     bool btWatcherFailed{ false };
     bool deviceConnected{ false };
     ULONGLONG lastPairEnumTick{ 0 };
+    ULONGLONG lastGattAttemptTick{ 0 };
 
     // Колбэки вотчера живут дольше момента Stop. Они захватывают не this, а
     // это состояние: после остановки указатель обнуляется, и поздно пришедший
@@ -588,14 +589,7 @@ struct AirPodsMonitor::Impl {
                 // Видимость определяется только реальным состоянием
                 // Bluetooth-подключения. Реклама обновляет заряд, но не может
                 // ни спрятать, ни показать плитку — поэтому нет мерцания.
-                bool connected = AnyHeadsetConnectedLocked();
-                // Сторож от «залипшего» Connected: если рекламы нет полчаса,
-                // система, скорее всего, просто не заметила отключение.
-                if (connected && lastAdvertUnixMs != 0 && now >= lastAdvertUnixMs &&
-                    (now - lastAdvertUnixMs) > kStaleConnectedMs) {
-                    connected = false;
-                }
-                telemetry.connected = connected;
+                telemetry.connected = AnyHeadsetConnectedLocked();
             } else {
                 // Вотчер не поднялся — старая стабильная схема по рекламе.
                 telemetry.connected =
@@ -618,13 +612,26 @@ struct AirPodsMonitor::Impl {
     // primary/secondary переводятся в left/right с учётом этого бита.
     // Если прошивка пришлёт другой формат, в отчёте останется hex — парсер
     // можно будет поправить без догадок.
+    bool SelectBatterySource(std::uint64_t address, std::uint64_t now) {
+        if (address == batteryAddress) return true;
+        if (batteryAddress != 0 && address != pairedAppleAddress &&
+            lastSuccessUnixMs != 0 && now >= lastSuccessUnixMs &&
+            now - lastSuccessUnixMs < kAdvertFallbackMs) return false;
+
+        batteryAddress = address;
+        leftLevel = rightLevel = caseLevel = -1;
+        leftCharging = rightCharging = caseCharging = false;
+        leftSeenMs = rightSeenMs = caseSeenMs = 0;
+        lastAdvertUnixMs = lastSuccessUnixMs = lastGattOkMs = 0;
+        return true;
+    }
+
     void MergeAppleAdvert(const Advert& advert, std::uint64_t now) {
         const std::vector<std::uint8_t>& data = advert.data;
         if (data.size() < 8) return;
         if (data[0] != 0x07) return;  // не сообщение с зарядом
 
         const std::uint16_t model = static_cast<std::uint16_t>((data[3] << 8) | data[4]);
-        deviceName = ModelName(model);
 
         const int status = data[5];
         // Apple-format: low nibble — primary pod, high — secondary; byte 7 low
@@ -638,6 +645,10 @@ struct AirPodsMonitor::Impl {
         const int right = leftPrimary ? secondary : primary;
 
         const int casePercent = DecodeNibble(data[7] & 0x0F);
+        if (left < 0 && right < 0 && casePercent < 0) return;
+        if (!SelectBatterySource(advert.address, now)) return;
+        deviceName = ModelName(model);
+        lastAppleAddress = advert.address;
         const int flags = (data[7] >> 4) & 0x0F;
         const bool primaryCharging = (flags & 0x01) != 0;
         const bool secondaryCharging = (flags & 0x02) != 0;
@@ -684,19 +695,22 @@ struct AirPodsMonitor::Impl {
         if (left >= 0 && left <= 100) {
             leftLevel = left;
             leftSeenMs = now;
+            leftCharging = false;
             any = true;
         }
         if (right >= 0 && right <= 100) {
             rightLevel = right;
             rightSeenMs = now;
+            rightCharging = false;
             any = true;
         }
         if (caseValue >= 0 && caseValue <= 100) {
             caseLevel = caseValue;
             caseSeenMs = now;
+            caseCharging = false;
             any = true;
         }
-        if (!name.empty() && Lower(name).find(L"airpods") != std::wstring::npos) {
+        if (LooksLikeHeadsetName(name)) {
             deviceName = name;
         }
         if (!any) return;
@@ -759,10 +773,12 @@ struct AirPodsMonitor::Impl {
 
         std::lock_guard lock(mutex);
         deviceList = std::move(records);
-        if (lastAppleAddress == 0) {
-            for (const DeviceRecord& record : deviceList) {
-                if (Lower(record.name).find(L"airpods") != std::wstring::npos) {
-                    lastAppleAddress = record.address;
+        pairedAppleAddress = 0;
+        for (const DeviceRecord& record : deviceList) {
+            if (record.address != 0 && LooksLikeHeadsetName(record.name)) {
+                if (pairedAppleAddress == 0) pairedAppleAddress = record.address;
+                if (record.address == lastAppleAddress) {
+                    pairedAppleAddress = record.address;
                     break;
                 }
             }
@@ -927,8 +943,7 @@ struct AirPodsMonitor::Impl {
             else if (caseValue < 0) caseValue = value;
         }
 
-        const std::wstring lowerName = Lower(info.name);
-        info.airPods = lowerName.find(L"airpods") != std::wstring::npos;
+        info.airPods = LooksLikeHeadsetName(info.name);
         if (!info.airPods && left >= 0 && right >= 0) {
             // Имени может не быть, но три уровня заряда у Apple-адреса — это AirPods.
             info.airPods = true;
@@ -937,8 +952,9 @@ struct AirPodsMonitor::Impl {
         if (info.airPods && (left >= 0 || right >= 0 || caseValue >= 0)) {
             const std::uint64_t now = NowUnixMs();
             std::lock_guard lock(mutex);
-            ApplyGattLevels(left, right, caseValue, info.name, now);
-            if (!gattLogged) {
+            const bool accepted = SelectBatterySource(address, now);
+            if (accepted) ApplyGattLevels(left, right, caseValue, info.name, now);
+            if (accepted && !gattLogged) {
                 gattLogged = true;
                 Diag::Log(L"airpods: GATT battery name=%ls left=%d right=%d case=%d",
                           info.name.empty() ? L"(unknown)" : info.name.c_str(), left, right, caseValue);
@@ -976,12 +992,6 @@ struct AirPodsMonitor::Impl {
             std::lock_guard lock(mutex);
             ++advertCount;
             if (copy.apple) {
-                if (copy.name.find(L"AirPods") != std::wstring::npos) deviceName = copy.name;
-                // Для GATT-запасного пути нужен адрес именно наушников (0x07),
-                // а не любого Apple-устройства поблизости.
-                if (copy.appleType == 0x07) lastAppleAddress = copy.address;
-                // «На связи» — это именно реклама наушников с зарядом, а не
-                // случайный Apple-гаджет рядом: иначе плитка висела бы вечно.
                 MergeAppleAdvert(copy, now);
             }
 
@@ -1006,17 +1016,27 @@ struct AirPodsMonitor::Impl {
 
         try {
             BluetoothLEAdvertisementWatcher watcher;
+            auto state = std::make_shared<WatchState>();
+            state->impl = this;
+            struct DisconnectCallback {
+                WatchState& state;
+                ~DisconnectCallback() {
+                    std::lock_guard lock(state.mutex);
+                    state.impl = nullptr;
+                }
+            } disconnect{*state};
             // Пассивный скан: заряд лежит в самом объявлении, а активный режим
             // ещё и шлёт запросы — лишний радиообмен ни к чему.
             watcher.ScanningMode(BluetoothLEScanningMode::Passive);
 
-            const auto token = watcher.Received(
-                [this](const BluetoothLEAdvertisementWatcher&,
+            const auto callback = watcher.Received(winrt::auto_revoke,
+                [state](const BluetoothLEAdvertisementWatcher&,
                        const BluetoothLEAdvertisementReceivedEventArgs& args) {
                     // Исключение не должно уходить через ABI в потоковый пул WinRT:
                     // это уронило бы Explorer вместе с виджетом.
                     try {
-                        OnAdvertisement(args);
+                        std::lock_guard lock(state->mutex);
+                        if (state->impl) state->impl->OnAdvertisement(args);
                     } catch (...) {
                     }
                 });
@@ -1040,7 +1060,6 @@ struct AirPodsMonitor::Impl {
             }
 
             watcher.Stop();
-            watcher.Received(token);
 
             {
                 std::lock_guard lock(mutex);
@@ -1118,35 +1137,42 @@ struct AirPodsMonitor::Impl {
             std::uint64_t knownAddress = 0;
             {
                 std::lock_guard lock(mutex);
-                knownAddress = lastAppleAddress;
+                knownAddress = lastAppleAddress != 0 ? lastAppleAddress : pairedAppleAddress;
             }
             if (knownAddress == 0 &&
                 (lastPairEnumTick == 0 || GetTickCount64() - lastPairEnumTick > 300000)) {
                 EnumeratePairedBle();
                 lastPairEnumTick = GetTickCount64();
                 std::lock_guard lock(mutex);
-                knownAddress = lastAppleAddress;
+                knownAddress = lastAppleAddress != 0 ? lastAppleAddress : pairedAppleAddress;
             }
 
             ScanOnce();
             // Основной источник — реклама: в ней есть заряд всех трёх компонентов.
             // GATT остаётся запасным вариантом для прошивок без сообщения 0x07.
-            bool haveBattery = false;
+            bool needBattery = false;
             std::uint64_t address = 0;
+            const auto now = NowUnixMs();
             {
                 std::lock_guard lock(mutex);
-                haveBattery = lastSuccessUnixMs != 0;
-                address = lastAppleAddress;
+                const bool shouldBeConnected = !btWatcherReady || AnyHeadsetConnectedLocked();
+                needBattery = shouldBeConnected && (lastSuccessUnixMs == 0 || now < lastSuccessUnixMs ||
+                              now - lastSuccessUnixMs >= kGattAfterMs);
+                address = pairedAppleAddress != 0 ? pairedAppleAddress : lastAppleAddress;
             }
-            if (!haveBattery) {
-                if (address == 0) {
-                    // AirPods в ушах могут не рекламироваться — берём адрес из
-                    // списка сопряжённых BLE-устройств Windows.
+            if (needBattery && (lastGattAttemptTick == 0 ||
+                                GetTickCount64() - lastGattAttemptTick >= kGattRetryMs) &&
+                WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT &&
+                AppState::Instance().IsAirPodsEnabled() &&
+                !AppState::Instance().IsFullscreenAppActive()) {
+                lastGattAttemptTick = GetTickCount64();
+                if (lastPairEnumTick == 0 || lastGattAttemptTick - lastPairEnumTick >= 300'000) {
+                    lastPairEnumTick = lastGattAttemptTick;
                     EnumeratePairedBle();
                     std::lock_guard lock(mutex);
-                    address = lastAppleAddress;
+                    address = pairedAppleAddress != 0 ? pairedAppleAddress : lastAppleAddress;
                 }
-                QueryGatt(address);
+                if (address != 0) QueryGatt(address);
             }
             Publish();
 

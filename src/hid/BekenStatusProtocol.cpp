@@ -78,7 +78,7 @@ bool Parse(std::uint16_t pid, std::span<const std::uint8_t> frame,
     }
     if (state == kStateFull) {
         out.level = (value >= kLevelMin && value <= kLevelMax) ? value : kLevelMax;
-        out.charging = true;
+        out.charging = false;
         return true;
     }
     if (state == kStateCharging) {

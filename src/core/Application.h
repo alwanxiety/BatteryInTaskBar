@@ -12,7 +12,7 @@ private:
     /// false — какой-то поток не удалось остановить; выгружать DLL нельзя.
     bool Stop();
     static DWORD WINAPI StaticPollingThread(LPVOID param);
-    DWORD PollingWorker();
+    static DWORD PollingWorker(HANDLE stopEvent, HWND window);
 
     WidgetWindow m_window;
     HANDLE m_stopEvent{ nullptr };

@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if (MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options(/utf-8 /EHsc)
 endif()
 
 enable_language(RC)
@@ -90,6 +90,7 @@ target_link_libraries(updater PRIVATE
         comctl32
         bcrypt
         winhttp
+        wintrust
         version
 )
 
@@ -123,3 +124,7 @@ add_executable(beken_status_protocol_test
 target_include_directories(beken_status_protocol_test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(beken_status_protocol_test PRIVATE UNICODE _UNICODE)
 add_test(NAME beken_status_protocol COMMAND beken_status_protocol_test)
+
+add_executable(device_telemetry_test tests/DeviceTelemetryTest.cpp)
+target_include_directories(device_telemetry_test PRIVATE src)
+add_test(NAME device_telemetry COMMAND device_telemetry_test)

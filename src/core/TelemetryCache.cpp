@@ -23,7 +23,7 @@ bool ReadDword(HKEY key, const wchar_t* name, DWORD& value) {
     DWORD type = 0;
     return RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size) ==
                ERROR_SUCCESS &&
-           type == REG_DWORD;
+           type == REG_DWORD && size == sizeof(value);
 }
 
 bool ReadQword(HKEY key, const wchar_t* name, std::uint64_t& value) {
@@ -31,22 +31,23 @@ bool ReadQword(HKEY key, const wchar_t* name, std::uint64_t& value) {
     DWORD type = 0;
     return RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size) ==
                ERROR_SUCCESS &&
-           type == REG_QWORD;
+           type == REG_QWORD && size == sizeof(value);
 }
 
 std::wstring ReadString(HKEY key, const wchar_t* name) {
     DWORD size = 0;
     DWORD type = 0;
     if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
-        type != REG_SZ || size < sizeof(wchar_t)) {
+        type != REG_SZ || size < sizeof(wchar_t) || size > 65536 || size % sizeof(wchar_t) != 0) {
         return {};
     }
     std::wstring value(size / sizeof(wchar_t), L'\0');
     if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(value.data()), &size) !=
-        ERROR_SUCCESS) {
+        ERROR_SUCCESS || type != REG_SZ || size % sizeof(wchar_t) != 0) {
         return {};
     }
-    while (!value.empty() && value.back() == L'\0') value.pop_back();
+    value.resize(size / sizeof(wchar_t));
+    if (const auto end = value.find(L'\0'); end != std::wstring::npos) value.resize(end);
     return value;
 }
 
@@ -73,10 +74,10 @@ void TelemetryCache::Restore() {
 
     std::uint64_t mouseSuccess = 0;
     std::uint64_t levelChangedAt = 0;
+    DWORD hidppFeature = 0;
     DWORD level = 0;
     DWORD charging = 0;
-    DWORD estimate = 0;
-    DWORD voltage = 0;
+    DWORD voltage = static_cast<DWORD>(-1);
     DWORD hasData = 0;
     if (ReadQword(key, L"MouseLastSuccess", mouseSuccess) &&
         ReadDword(key, L"MouseLevel", level) && level <= 100 &&
@@ -87,26 +88,39 @@ void TelemetryCache::Restore() {
         // В старых версиях в кэш могло попасть имя ресивера — на плитке это
         // выглядело как «USB Receiver» вместо мыши.
         if (LooksLikeReceiverName(telemetry.deviceName)) telemetry.deviceName.clear();
+        telemetry.sourceId = ReadString(key, L"MouseSource");
         telemetry.batteryLevel = static_cast<int>(level);
         ReadDword(key, L"MouseCharging", charging);
-        telemetry.isCharging = charging != 0;
-        ReadDword(key, L"MouseEstimate", estimate);
-        telemetry.estimatedMinutes = static_cast<int>(estimate);
         ReadDword(key, L"MouseVoltage", voltage);
         telemetry.voltageMv = static_cast<int>(voltage);
+        ReadDword(key, L"MouseHidppBatteryFeature", hidppFeature);
+        using LogitechProtocol::BatteryFeature;
+        const bool validHidppFeature =
+            (hidppFeature == static_cast<DWORD>(BatteryFeature::Unified) && telemetry.voltageMv <= 0) ||
+            (hidppFeature == static_cast<DWORD>(BatteryFeature::Status) && telemetry.voltageMv <= 0) ||
+            (hidppFeature == static_cast<DWORD>(BatteryFeature::Voltage) && telemetry.voltageMv > 0);
+        if (validHidppFeature) telemetry.hidppBatteryFeature = static_cast<std::uint16_t>(hidppFeature);
         telemetry.hasData = true;
         // Метка «когда заряд последний раз менялся» переживает перезапуск
         // Explorer: иначе «(?)» никогда бы не появился у тех, кто часто
         // перезапускает оболочку.
         ReadQword(key, L"MouseLevelChangedAt", levelChangedAt);
-        AppState::Instance().RestoreTelemetry(telemetry, mouseSuccess, levelChangedAt);
+        // Старые снимки Logitech без кода команды могли содержать сглаженный
+        // процент или оценку по напряжению после таймаута прямого запроса.
+        const bool unverifiedLogitech = !validHidppFeature &&
+                                        telemetry.sourceId.find(L"|Logitech|hidpp:") != std::wstring::npos;
+        const bool anonymousCharging = telemetry.sourceId.empty() && telemetry.deviceName.empty() &&
+                                       charging != 0;
+        if (!unverifiedLogitech && !anonymousCharging) {
+            AppState::Instance().RestoreTelemetry(telemetry, mouseSuccess, levelChangedAt);
+        }
     }
 
     std::uint64_t headsetSuccess = 0;
     std::uint64_t headsetSeen = 0;
-    DWORD left = 0;
-    DWORD right = 0;
-    DWORD caseLevel = 0;
+    DWORD left = static_cast<DWORD>(-1);
+    DWORD right = static_cast<DWORD>(-1);
+    DWORD caseLevel = static_cast<DWORD>(-1);
     DWORD leftCharging = 0;
     DWORD rightCharging = 0;
     DWORD caseCharging = 0;
@@ -152,13 +166,14 @@ void TelemetryCache::SaveFromState() {
         return;
     }
 
-    WriteDword(key, L"Version", 1);
+    WriteDword(key, L"Version", 4);
     WriteDword(key, L"MouseHasData", mouse.hasData ? 1 : 0);
     WriteDword(key, L"MouseLevel", static_cast<DWORD>(mouse.batteryLevel));
-    WriteDword(key, L"MouseCharging", mouse.isCharging ? 1 : 0);
-    WriteDword(key, L"MouseEstimate", static_cast<DWORD>(mouse.estimatedMinutes));
+    WriteDword(key, L"MouseCharging", 0);
     WriteDword(key, L"MouseVoltage", static_cast<DWORD>(mouse.voltageMv));
+    WriteDword(key, L"MouseHidppBatteryFeature", mouse.hidppBatteryFeature);
     WriteString(key, L"MouseName", mouse.deviceName);
+    WriteString(key, L"MouseSource", mouse.sourceId);
     WriteQword(key, L"MouseLastSuccess", state.LastSuccessUnixMs());
     WriteQword(key, L"MouseLevelChangedAt", state.LevelChangedAtUnixMs());
 

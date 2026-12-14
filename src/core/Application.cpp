@@ -4,6 +4,9 @@
 #include "core/DeviceManager.h"
 #include "core/Diagnostics.h"
 #include "core/TelemetryCache.h"
+#include <algorithm>
+#include <memory>
+#include <new>
 
 namespace {
 // Период опроса устройства: 40 шагов по 100 мс с проверкой события остановки/пересканирования.
@@ -13,10 +16,19 @@ constexpr int kPollDelaySteps = 40;
 // таймаутов по молчащим интерфейсам. После трёх неудач подряд ждём 30 с.
 constexpr int kPollIdleSteps = 300;
 constexpr int kFailuresBeforeSlow = 3;
+thread_local HANDLE g_pollStopEvent = nullptr;
 
-/// Прервать текущий цикл, если на передний план вышло полноэкранное приложение.
-bool FullscreenPauseRequested() noexcept {
-    return AppState::Instance().IsFullscreenAppActive();
+struct PollContext {
+    HANDLE stopEvent = nullptr;
+    HWND window = nullptr;
+    ~PollContext() {
+        if (stopEvent) CloseHandle(stopEvent);
+    }
+};
+
+bool ShouldStopPolling() noexcept {
+    return WaitForSingleObject(g_pollStopEvent, 0) == WAIT_OBJECT_0 ||
+           AppState::Instance().IsFullscreenAppActive();
 }
 }
 
@@ -34,8 +46,16 @@ bool Application::Run() {
 
     AirPodsMonitor::Instance().Start();
 
-    m_pollingThread = CreateThread(nullptr, 0, StaticPollingThread, this, 0, nullptr);
+    auto context = std::unique_ptr<PollContext>(new (std::nothrow) PollContext{});
+    if (!context) return Stop();
+    context->window = m_window.Handle();
+    const HANDLE process = GetCurrentProcess();
+    if (!DuplicateHandle(process, m_stopEvent, process, &context->stopEvent,
+                         SYNCHRONIZE, FALSE, 0)) return Stop();
+    auto* threadContext = context.release();
+    m_pollingThread = CreateThread(nullptr, 0, StaticPollingThread, threadContext, 0, nullptr);
     if (!m_pollingThread) {
+        delete threadContext;
         return Stop();
     }
 
@@ -52,9 +72,14 @@ bool Application::Run() {
 bool Application::Stop() {
     if (m_stopEvent) SetEvent(m_stopEvent);
 
+    bool pollingStopped = true;
     if (m_pollingThread) {
-        // Поток опроса спит шагами по 100 мс и всегда завершается быстро.
-        WaitForSingleObject(m_pollingThread, INFINITE);
+        const auto deadline = GetTickCount64() + 5000;
+        do {
+            CancelSynchronousIo(m_pollingThread);
+            pollingStopped = WaitForSingleObject(m_pollingThread, 100) == WAIT_OBJECT_0;
+        } while (!pollingStopped && GetTickCount64() < deadline);
+        if (!pollingStopped) Diag::Log(L"telemetry: driver did not finish in 5 s; DLL stays loaded");
         CloseHandle(m_pollingThread);
         m_pollingThread = nullptr;
     }
@@ -68,23 +93,35 @@ bool Application::Stop() {
     // Destroy сначала join'ит отчётный поток. Отчёт читает AirPodsMonitor,
     // поэтому останавливать AirPods нужно только после разрушения окна.
     m_window.Destroy();
-    return AirPodsMonitor::Instance().Stop();
+    const bool airPodsStopped = AirPodsMonitor::Instance().Stop();
+    return pollingStopped && airPodsStopped;
 }
 
 DWORD WINAPI Application::StaticPollingThread(LPVOID param) {
-    return static_cast<Application*>(param)->PollingWorker();
+    std::unique_ptr<PollContext> context(static_cast<PollContext*>(param));
+    g_pollStopEvent = context->stopEvent;
+    for (;;) {
+        try {
+            return PollingWorker(context->stopEvent, context->window);
+        } catch (...) {
+            try {
+                Diag::Log(L"telemetry: polling failed with an exception; retrying");
+            } catch (...) {
+            }
+            if (WaitForSingleObject(context->stopEvent, 5000) != WAIT_TIMEOUT) return 0;
+        }
+    }
 }
 
-DWORD Application::PollingWorker() {
-    try {
-        DeviceManager manager;
-        bool pendingRescan = false;
-        bool paused = false;
-        int failures = 0;
-        ULONGLONG lastCacheSave = 0;
-        DeviceTelemetry lastCached = AppState::Instance().GetTelemetry();
+DWORD Application::PollingWorker(HANDLE stopEvent, HWND window) {
+    DeviceManager manager;
+    auto& state = AppState::Instance();
+    bool pendingRescan = false;
+    bool paused = false;
+    int failures = 0;
+    ULONGLONG lastCacheSave = 0;
 
-    while (WaitForSingleObject(m_stopEvent, 0) == WAIT_TIMEOUT) {
+    while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
         // Кэш пишем не чаще раза в 5 минут и сразу при изменении данных:
         // после рестарта Explorer плитка не должна показывать «поиск».
         const ULONGLONG cacheTick = GetTickCount64();
@@ -104,41 +141,47 @@ DWORD Application::PollingWorker() {
         }
 
         if (!fullscreen) {
-            const bool forceRescan = pendingRescan || AppState::Instance().CheckAndResetRescan();
+            const bool requested = state.CheckAndResetRescan();
+            const bool forceRescan = pendingRescan || requested;
             pendingRescan = false;
 
             // Неудачный опрос — это норма: беспроводная мышь засыпает после 10–15 с простоя.
             // Последние известные показатели не сбрасываем, иначе вместо заряда появлялось бы «СПИТ».
             DeviceTelemetry telemetry;
-            const bool ok = manager.Poll(telemetry, forceRescan, FullscreenPauseRequested);
-            failures = ok ? 0 : failures + 1;
+            const bool ok = manager.Poll(telemetry, forceRescan, ShouldStopPolling);
+            if (WaitForSingleObject(stopEvent, 0) != WAIT_TIMEOUT) return 0;
+            const auto& trace = manager.LastTrace();
+            if (!trace.aborted) failures = ok ? 0 : (std::min)(failures + 1, kFailuresBeforeSlow);
             // Что именно пробовали и кто ответил — пригодится в отчёте.
-            AppState::Instance().SetPollTrace(manager.LastTrace());
+            state.SetPollTrace(trace);
 
             if (ok) {
-                const std::uint64_t previous = AppState::Instance().LastSuccessUnixMs();
-                const std::uint64_t now = AppState::Instance().MarkPollSuccess();
+                const auto before = state.GetTelemetry();
+                const std::uint64_t previous = state.LastSuccessUnixMs();
+                if (state.UpdateTelemetry(telemetry)) WidgetWindow::NotifyTelemetryChanged(window);
+                const auto after = state.GetTelemetry();
+                const std::uint64_t now = state.LastSuccessUnixMs();
 
-                // В журнал — только первое пробуждение после старта и возврат данных после
-                // долгой паузы: построчная запись каждого опроса раздула бы файл.
-                if (previous == 0) {
-                    Diag::Log(L"telemetry: first successful poll, device=%ls, level=%d%%",
-                              telemetry.deviceName.empty() ? L"(unknown)" : telemetry.deviceName.c_str(),
-                              telemetry.batteryLevel);
+                if (!before.hasData || before.sourceId != after.sourceId ||
+                    before.deviceName != after.deviceName) {
+                    Diag::Log(L"telemetry: provider=%ls, name=%ls -> %ls, level=%d -> %d, charging=%d",
+                              trace.bluetoothAnswered ? L"PnP" : trace.selectedProvider.c_str(),
+                              before.deviceName.empty() ? L"(unknown)" : before.deviceName.c_str(),
+                              after.deviceName.empty() ? L"(unknown)" : after.deviceName.c_str(),
+                              before.batteryLevel, after.batteryLevel, after.isCharging ? 1 : 0);
                 } else if (now > previous && (now - previous) / 1000 >= 60) {
                     Diag::Log(L"telemetry: data resumed after %llu s",
                               static_cast<unsigned long long>((now - previous) / 1000));
                 }
 
-                if (AppState::Instance().UpdateTelemetry(telemetry)) {
-                    // PostMessage потокобезопасен; окно живёт дольше этого потока (см. Stop).
-                    m_window.NotifyTelemetryChanged();
-                }
-                if (!(telemetry == lastCached)) {
+                if (before != after) {
                     TelemetryCache::SaveFromState();
-                    lastCached = telemetry;
                     lastCacheSave = GetTickCount64();
                 }
+            } else if (trace.deviceRemoved) {
+                state.ClearTelemetry();
+                WidgetWindow::NotifyTelemetryChanged(window);
+                TelemetryCache::SaveFromState();
             }
         }
         // Запросы на пересканирование во время паузы не теряем: флаг остаётся
@@ -153,7 +196,7 @@ DWORD Application::PollingWorker() {
         GetCursorPos(&waitCursor);
 
         for (int i = 0; i < steps; ++i) {
-            if (WaitForSingleObject(m_stopEvent, kPollDelayStepMs) != WAIT_TIMEOUT) return 0;
+            if (WaitForSingleObject(stopEvent, kPollDelayStepMs) != WAIT_TIMEOUT) return 0;
             if (AppState::Instance().CheckAndResetRescan()) {
                 // Устройство подключилось/отключилось — не ждём конца периода.
                 pendingRescan = true;
@@ -169,13 +212,4 @@ DWORD Application::PollingWorker() {
         }
     }
     return 0;
-    } catch (...) {
-        // Любое C++-исключение в потоке иначе вызвало бы std::terminate и
-        // уронило explorer.exe вместе с панелью задач.
-        try {
-            Diag::Log(L"telemetry: polling thread aborted by exception");
-        } catch (...) {
-        }
-        return 0;
-    }
 }

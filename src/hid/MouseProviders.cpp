@@ -1,6 +1,7 @@
 #include "hid/MouseProviders.h"
 #include "core/Diagnostics.h"
 #include "hid/BekenStatusProtocol.h"
+#include "hid/LogitechProtocol.h"
 #include "hid/RedSquareProtocol.h"
 #include <windows.h>
 #include <hidsdi.h>
@@ -8,7 +9,6 @@
 #include <setupapi.h>
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cwctype>
@@ -21,7 +21,7 @@
 #undef max
 
 namespace {
-std::atomic<bool> g_pollAbort{ false };
+thread_local bool (*g_shouldAbortPoll)() noexcept = nullptr;
 
 std::uint64_t NowUnixMs() {
     return static_cast<std::uint64_t>(
@@ -67,28 +67,26 @@ bool LooksLikeNonMouse(const std::wstring& name) {
     return false;
 }
 
-// Мышь важнее безымянного ресивера, ресивер — важнее прочей периферии.
 int MouseNameScore(const std::wstring& name) {
     if (ContainsNoCase(name, L"mouse") || ContainsNoCase(name, L"мышь") ||
         ContainsNoCase(name, L"мыш")) {
         return 3;
     }
-    if (ContainsNoCase(name, L"receiver") || ContainsNoCase(name, L"2.4g") ||
-        ContainsNoCase(name, L"wireless") || ContainsNoCase(name, L"приемник") ||
-        ContainsNoCase(name, L"приёмник") || ContainsNoCase(name, L"беспровод")) {
-        return 2;
+    for (const wchar_t* model : { L"mx master", L"mx anywhere", L"superlight",
+                                  L"deathadder", L"basilisk", L"magic mouse" }) {
+        if (ContainsNoCase(name, model)) return 2;
     }
-    return 1;
+    return 0;
 }
 
 constexpr DEVPROPKEY kPkeyBatteryLevel = {
     { 0x104ea319, 0x6ee2, 0x4701, { 0xbd, 0x47, 0x8d, 0xdb, 0xf4, 0x25, 0xbb, 0xe5 } }, 2
 };
-constexpr GUID kGuidBth = {
-    0xe0cbf06c, 0xcd8b, 0x4647, { 0xbb, 0x8a, 0x26, 0x3b, 0x43, 0xf0, 0xf9, 0x74 }
-};
 constexpr GUID kGuidHidClass = {
     0x745A17A0, 0x74D3, 0x11D0, { 0xB6, 0xFE, 0x00, 0xA0, 0xC9, 0x0F, 0x57, 0xDA }
+};
+constexpr GUID kGuidMouseClass = {
+    0x4D36E96F, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 }
 };
 
 // --- Battery Strength (Generic Device Controls 0x06 / 0x20) ---
@@ -224,12 +222,12 @@ bool ReadInputReport(HANDLE dev, const HIDP_CAPS& caps, UCHAR reportId,
 
 }  // namespace
 
-void PollAbort::Set(bool requested) noexcept {
-    g_pollAbort.store(requested, std::memory_order_relaxed);
+void PollAbort::SetCheck(bool (*shouldAbort)() noexcept) noexcept {
+    g_shouldAbortPoll = shouldAbort;
 }
 
 bool PollAbort::Requested() noexcept {
-    return g_pollAbort.load(std::memory_order_relaxed);
+    return g_shouldAbortPoll && g_shouldAbortPoll();
 }
 
 bool LooksLikeReceiverName(const std::wstring& name) {
@@ -249,9 +247,6 @@ bool LogitechProvider::Match(uint16_t vid, uint16_t) const noexcept { return vid
 bool LogitechProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTelemetry& outData) {
     if (caps.UsagePage < 0xFF00 || caps.InputReportByteLength < 20 || caps.OutputReportByteLength < 20 || caps.InputReportByteLength > 256 || caps.OutputReportByteLength > 256) return false;
     ReportSizes sizes{ caps.InputReportByteLength, caps.OutputReportByteLength };
-    HIDD_ATTRIBUTES attr{ sizeof(HIDD_ATTRIBUTES) };
-    if (!HidD_GetAttributes(hDev, &attr)) return false;
-
     // Сначала индексы, которые уже отвечали: у спящей мыши это единственная
     // попытка вместо полного перебора шести индексов и 0xFF. Порядок — по
     // возрастанию, как раньше: мышь (1..6) важнее служебного 0xFF, иначе
@@ -259,37 +254,38 @@ bool LogitechProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTelemetry
     std::vector<uint8_t> cachedIndices;
     cachedIndices.reserve(m_cache.size());
     for (const BatteryCache& cached : m_cache) {
-        if (cached.pid != attr.ProductID || cached.type == BatteryCache::BatteryType::None) continue;
+        if (cached.interfaceId != outData.sourceId || !cached.battery) continue;
         cachedIndices.push_back(cached.deviceIndex);
     }
     std::sort(cachedIndices.begin(), cachedIndices.end());
     for (const uint8_t index : cachedIndices) {
-        if (QueryCachedOrDiscover(hDev, sizes, attr.ProductID, index, outData)) return true;
+        if (QueryCachedOrDiscover(hDev, sizes, index, outData)) return true;
         if (PollAbort::Requested()) return false;
     }
-    const auto alreadyTried = [this, pid = attr.ProductID](uint8_t index) {
-        for (const BatteryCache& cached : m_cache) {
-            if (cached.pid == pid && cached.deviceIndex == index &&
-                cached.type != BatteryCache::BatteryType::None) {
-                return true;
-            }
-        }
-        return false;
+    const auto alreadyTried = [&cachedIndices](uint8_t index) {
+        return std::binary_search(cachedIndices.begin(), cachedIndices.end(), index);
     };
     for (uint8_t d = 1; d <= 6; ++d) {
         if (PollAbort::Requested()) return false;
-        if (!alreadyTried(d) && QueryCachedOrDiscover(hDev, sizes, attr.ProductID, d, outData)) return true;
+        if (!alreadyTried(d) && QueryCachedOrDiscover(hDev, sizes, d, outData)) return true;
     }
     if (PollAbort::Requested()) return false;
-    return !alreadyTried(0xFF) && QueryCachedOrDiscover(hDev, sizes, attr.ProductID, 0xFF, outData);
+    return !alreadyTried(0xFF) && QueryCachedOrDiscover(hDev, sizes, 0xFF, outData);
 }
 
-LogitechProvider::BatteryCache* LogitechProvider::FindCache(uint16_t pid, uint8_t devIdx) noexcept {
-    // Запись с типом None — это «уже пробовали и не нашли»: она хранит паузу
-    // перед повторным перечислением, поэтому pid/deviceIndex не сбрасываем.
-    for (auto& c : m_cache) if (c.pid == pid && c.deviceIndex == devIdx) return &c;
-    for (auto& c : m_cache) if (c.pid == 0 && c.deviceIndex == 0) { c = BatteryCache{}; c.pid = pid; c.deviceIndex = devIdx; return &c; }
-    return nullptr;
+LogitechProvider::BatteryCache& LogitechProvider::FindCache(const std::wstring& interfaceId,
+                                                           uint8_t devIdx) {
+    for (auto& entry : m_cache) {
+        if (entry.interfaceId == interfaceId && entry.deviceIndex == devIdx) return entry;
+    }
+    auto oldest = std::min_element(m_cache.begin(), m_cache.end(),
+                                   [](const BatteryCache& a, const BatteryCache& b) {
+                                       return a.lastUsedTick < b.lastUsedTick;
+                                   });
+    *oldest = BatteryCache{};
+    oldest->interfaceId = interfaceId;
+    oldest->deviceIndex = devIdx;
+    return *oldest;
 }
 
 int LogitechProvider::VoltageToPercent(int voltageMv) noexcept {
@@ -305,67 +301,88 @@ int LogitechProvider::VoltageToPercent(int voltageMv) noexcept {
     return 0;
 }
 
-bool LogitechProvider::QueryCachedOrDiscover(HANDLE hDev, const ReportSizes& sizes, uint16_t pid, uint8_t devIdx, DeviceTelemetry& outData) {
-    BatteryCache* cache = FindCache(pid, devIdx);
-    if (!cache) return false;
-    if (cache->type == BatteryCache::BatteryType::None) {
-        // Недавно перечисляли и не нашли: спящая мышь не ответит и сейчас,
-        // а каждый такой перебор — это несколько таймаутов SendPacket.
-        if (GetTickCount64() < cache->retryDiscoveryTick) return false;
-        cache->unifiedIndex = GetFeatureIndex(hDev, sizes, devIdx, 0x1004); cache->legacyIndex = GetFeatureIndex(hDev, sizes, devIdx, 0x1000); cache->voltageIndex = GetFeatureIndex(hDev, sizes, devIdx, 0x1001);
-        if (cache->unifiedIndex) cache->type = BatteryCache::BatteryType::Unified; else if (cache->legacyIndex) cache->type = BatteryCache::BatteryType::Legacy; else if (cache->voltageIndex) cache->type = BatteryCache::BatteryType::Voltage;
-        if (cache->type == BatteryCache::BatteryType::None) {
-            // Конфигурацию не нашли — не стираем pid/индекс, иначе следующий
-            // цикл снова начнёт с нуля. Просто выдерживаем паузу.
+bool LogitechProvider::QueryCachedOrDiscover(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, DeviceTelemetry& outData) {
+    using LogitechProtocol::BatteryFeature;
+    BatteryCache* cache = &FindCache(outData.sourceId, devIdx);
+    const auto now = GetTickCount64();
+    cache->lastUsedTick = now;
+    const auto sourceId = outData.sourceId + L"|hidpp:" + std::to_wstring(devIdx);
+    if (!cache->battery) {
+        if (now < cache->retryDiscoveryTick || PollAbort::Requested()) return false;
+        const auto previous = AppState::Instance().GetTelemetry();
+        if (previous.sourceId == sourceId && previous.batteryLevel >= 0 && previous.voltageMv <= 0) {
+            cache->percentageRequired = true;
+        }
+        cache->battery = LogitechProtocol::DiscoverBattery([&](BatteryFeature feature) {
+            return GetFeatureIndex(hDev, sizes, devIdx, static_cast<uint16_t>(feature));
+        }, cache->percentageRequired);
+        if (!cache->battery) {
             cache->retryDiscoveryTick = GetTickCount64() + 15000;
             return false;
         }
-        cache->nameIndex = GetFeatureIndex(hDev, sizes, devIdx, 0x0005);
-        if (cache->nameIndex) {
-            cache->name = QueryDeviceNameWithIndex(hDev, sizes, devIdx, cache->nameIndex);
-            // HID++ иногда отдаёт имя самого ресивера, а не мыши.
-            if (LooksLikeReceiverName(cache->name)) cache->name.clear();
-        }
     }
+    const auto failed = [&] {
+        if (!PollAbort::Requested() && ++cache->failedQueries >= 3) {
+            cache->battery.reset();
+            cache->nameIndex = 0;
+            cache->name.clear();
+            cache->retryNameTick = 0;
+            cache->failedQueries = 0;
+        }
+        return false;
+    };
+    const auto [feature, index] = *cache->battery;
     std::array<uint8_t, 20> resp{};
-    switch (cache->type) {
-    case BatteryCache::BatteryType::Unified: {
-        if (!SendPacket(hDev, sizes, devIdx, cache->unifiedIndex, 0x01, {}, resp)) return false;
-
-        // Сглаживание с плавающей точкой (0.8/0.2) — без целочисленного «залипания».
-        const int rawLevel = std::clamp<int>(resp[4], 0, 100);
-        if (cache->smoothedLevel < 0.0) {
-            cache->smoothedLevel = static_cast<double>(rawLevel);
-        } else {
-            cache->smoothedLevel = cache->smoothedLevel * 0.8 + static_cast<double>(rawLevel) * 0.2;
-            if (std::abs(cache->smoothedLevel - rawLevel) < 0.5) cache->smoothedLevel = static_cast<double>(rawLevel);
-        }
-        outData.batteryLevel = std::clamp(static_cast<int>(std::lround(cache->smoothedLevel)), 0, 100);
-
-        // resp[6] — не битовая маска, а код состояния (HID++ 2.0): 0 — разряд,
-        // 1 — заряжается, 2 — почти полный, 3 — полный, 4 — медленная зарядка,
-        // 5/6 — некорректная батарея/перегрев. Раньше здесь проверялся бит 0x80,
-        // которого в этом байте не бывает, поэтому зарядка не отображалась.
-        outData.isCharging = (resp[6] >= 1 && resp[6] <= 4);
+    switch (feature) {
+    case BatteryFeature::Unified:
+        if (!SendPacket(hDev, sizes, devIdx, index, 0x01, {}, resp)) return failed();
+        if (resp[4] > 100) return failed();
+        outData.batteryLevel = resp[4];
+        outData.isCharging = LogitechProtocol::IsUnifiedCharging(resp[6]);
         break;
-    }
-    case BatteryCache::BatteryType::Legacy: if (!SendPacket(hDev, sizes, devIdx, cache->legacyIndex, 0x00, {}, resp)) return false; if (resp[4] > 100) return false; outData.batteryLevel = resp[4]; outData.isCharging = (resp[6] >= 1 && resp[6] <= 4); break;
-    case BatteryCache::BatteryType::Voltage: {
-        if (!SendPacket(hDev, sizes, devIdx, cache->voltageIndex, 0x00, {}, resp)) return false;
+    case BatteryFeature::Status:
+        if (!SendPacket(hDev, sizes, devIdx, index, 0x00, {}, resp)) return failed();
+        if (resp[4] > 100) return failed();
+        outData.isCharging = LogitechProtocol::IsLegacyCharging(resp[6]);
+        outData.levelFromCache = resp[4] == 0 && resp[6] != 0 && resp[6] != 3;
+        outData.batteryLevel = resp[6] == 3 ? 100 : (outData.levelFromCache ? -1 : resp[4]);
+        break;
+    case BatteryFeature::Voltage: {
+        if (!SendPacket(hDev, sizes, devIdx, index, 0x00, {}, resp)) return failed();
         const int millivolts = (resp[4] << 8) | resp[5];
+        if (millivolts < 2500 || millivolts > 5000) return failed();
         outData.voltageMv = millivolts;
         outData.batteryLevel = VoltageToPercent(millivolts);
         // 0x1001: бит 7 — питание подключено, младшие 2 бита — ChargeStatus
         // (0 — идёт зарядка, 1 — заряжено, 2 — не заряжается).
-        outData.isCharging = (resp[6] & 0x80) != 0 && ((resp[6] & 0x03) == 0 || (resp[6] & 0x03) == 1);
+        outData.isCharging = (resp[6] & 0x80) != 0 && (resp[6] & 0x03) == 0;
         break;
     }
-    default: return false;
     }
-    if (!cache->name.empty()) outData.deviceName = cache->name; return true;
+    if (feature != BatteryFeature::Voltage) cache->percentageRequired = true;
+    outData.hidppBatteryFeature = static_cast<std::uint16_t>(feature);
+    if (cache->loggedFeature != feature) {
+        Diag::Log(L"Logitech: battery feature 0x%04X, slot=%u, level=%d, voltage=%d mV",
+                  static_cast<unsigned>(feature), static_cast<unsigned>(devIdx),
+                  outData.batteryLevel, outData.voltageMv);
+        cache->loggedFeature = feature;
+    }
+    cache->failedQueries = 0;
+    if (cache->name.empty() && now >= cache->retryNameTick && !PollAbort::Requested()) {
+        cache->retryNameTick = now + 30'000;
+        if (!cache->nameIndex) cache->nameIndex = GetFeatureIndex(hDev, sizes, devIdx, 0x0005).value_or(0);
+        if (cache->nameIndex) {
+            cache->name = QueryDeviceNameWithIndex(hDev, sizes, devIdx, cache->nameIndex);
+            if (LooksLikeReceiverName(cache->name)) cache->name.clear();
+        }
+    }
+    outData.deviceName = cache->name;
+    outData.sourceId = sourceId;
+    return true;
 }
 
 bool LogitechProvider::SendPacket(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint8_t featIdx, uint8_t fnId, std::span<const uint8_t> params, std::span<uint8_t, 20> outResponse) noexcept {
+    if (PollAbort::Requested()) return false;
     const bool longReport = sizes.outputLen >= 20 && sizes.inputLen >= 20; const uint8_t reportId = longReport ? 0x11 : 0x10;
     std::array<uint8_t, 256> report{}; report[0] = reportId; report[1] = devIdx; report[2] = featIdx; report[3] = static_cast<uint8_t>((fnId << 4) | 0x07);
     if (params.size()) memcpy(&report[4], params.data(), std::min(params.size(), (size_t)(longReport ? 16 : 3)));
@@ -387,14 +404,16 @@ bool LogitechProvider::SendPacket(HANDLE hDev, const ReportSizes& sizes, uint8_t
     OVERLAPPED readOv{};
     readOv.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!readOv.hEvent) return false;
-    for (int i = 0; i < 2; ++i) {
+    const ULONGLONG deadline = GetTickCount64() + 200;
+    while (GetTickCount64() < deadline) {
         if (PollAbort::Requested()) break;
         DWORD read = 0;
         ResetOverlapped(readOv);
         const bool started = ReadFile(hDev, response.data(), sizes.inputLen, &read, &readOv) != FALSE;
-        if (!started && GetLastError() != ERROR_IO_PENDING) continue;
-        if (started || WaitForIo(hDev, readOv, 100, read)) {
-            if (read >= 7 && response[0] == reportId && response[1] == devIdx && response[2] == featIdx) {
+        if (!started && GetLastError() != ERROR_IO_PENDING) break;
+        const auto now = GetTickCount64();
+        if (started || WaitForIo(hDev, readOv, now < deadline ? static_cast<DWORD>(deadline - now) : 0, read)) {
+            if (LogitechProtocol::MatchesReply(report, std::span(response.data(), read))) {
                 memcpy(outResponse.data(), response.data(), std::min<size_t>(read, 20));
                 CloseHandle(readOv.hEvent);
                 return true;
@@ -405,20 +424,22 @@ bool LogitechProvider::SendPacket(HANDLE hDev, const ReportSizes& sizes, uint8_t
     return false;
 }
 
-uint8_t LogitechProvider::GetFeatureIndex(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint16_t featureId) noexcept {
+std::optional<uint8_t> LogitechProvider::GetFeatureIndex(HANDLE hDev, const ReportSizes& sizes,
+                                                        uint8_t devIdx, uint16_t featureId) noexcept {
     std::array<uint8_t, 2> params = { static_cast<uint8_t>(featureId >> 8), static_cast<uint8_t>(featureId & 0xFF) };
     std::array<uint8_t, 20> resp{};
-    return SendPacket(hDev, sizes, devIdx, 0x00, 0x00, params, resp) ? resp[4] : 0;
+    if (!SendPacket(hDev, sizes, devIdx, 0x00, 0x00, params, resp)) return std::nullopt;
+    return resp[4];
 }
 
-std::wstring LogitechProvider::QueryDeviceNameWithIndex(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint8_t fNameIdx) noexcept {
+std::wstring LogitechProvider::QueryDeviceNameWithIndex(HANDLE hDev, const ReportSizes& sizes, uint8_t devIdx, uint8_t fNameIdx) {
     std::array<uint8_t, 20> resp{};
     if (!SendPacket(hDev, sizes, devIdx, fNameIdx, 0x00, {}, resp)) return {};
     uint8_t totalLen = resp[4]; if (totalLen == 0 || totalLen > 64) return {};
     std::string rawName; rawName.reserve(totalLen);
     for (uint8_t read = 0; read < totalLen;) {
         std::array<uint8_t, 1> p = { read };
-        if (!SendPacket(hDev, sizes, devIdx, fNameIdx, 0x01, p, resp)) break;
+        if (!SendPacket(hDev, sizes, devIdx, fNameIdx, 0x01, p, resp)) return {};
         for (size_t b = 0; b < 16 && read < totalLen; ++b, ++read) if (resp[4 + b]) rawName.push_back(resp[4 + b]);
     }
     if (rawName.empty()) return {};
@@ -432,15 +453,40 @@ std::wstring LogitechProvider::QueryDeviceNameWithIndex(HANDLE hDev, const Repor
 
 // --- RazerProvider ---
 bool RazerProvider::Match(uint16_t vid, uint16_t) const noexcept { return vid == 0x1532; }
-bool RazerProvider::Query(HANDLE hDev, const HIDP_CAPS&, DeviceTelemetry& outData) {
-    std::array<uint8_t, 90> report{}; report[5] = 0x02; report[6] = 0x07; report[7] = 0x80;
-    for (size_t i = 2; i < 88; ++i) report[88] ^= report[i];
-    if (HidD_SetFeature(hDev, report.data(), 90)) {
-        Sleep(10); report.fill(0);
-        if (HidD_GetFeature(hDev, report.data(), 90) && report[9] > 0) {
-            outData.batteryLevel = (report[9] <= 100) ? report[9] : static_cast<int>(report[9] * 100.0f / 255.0f);
-            outData.isCharging = (report[10] != 0); return true;
-        }
+bool RazerProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTelemetry& outData) {
+    const ULONG length = caps.FeatureReportByteLength;
+    if (length != 90 && length != 91) return false;
+    const auto read = [hDev, length](std::uint8_t transaction, std::uint8_t command,
+                                   std::uint8_t& value) {
+        if (PollAbort::Requested()) return false;
+        std::array<std::uint8_t, 91> buffer{};
+        auto report = std::span(buffer.data() + (length - 90), 90);
+        report[1] = transaction;
+        report[5] = 0x02;
+        report[6] = 0x07;
+        report[7] = command;
+        report[88] = report[5] ^ report[6] ^ report[7];
+        if (!HidD_SetFeature(hDev, buffer.data(), length)) return false;
+        Sleep(10);
+        if (PollAbort::Requested()) return false;
+        buffer.fill(0);
+        if (!HidD_GetFeature(hDev, buffer.data(), length) || report[0] != 0x02 ||
+            report[2] != 0 || report[3] != 0 || report[5] < 2 ||
+            report[6] != 0x07 || report[7] != command) return false;
+        value = report[9];
+        return true;
+    };
+
+    for (const auto transaction : { std::uint8_t{0x1F}, std::uint8_t{0x3F},
+                                    std::uint8_t{0xFF}, std::uint8_t{0} }) {
+        std::uint8_t rawLevel = 0;
+        if (!read(transaction, 0x80, rawLevel)) continue;
+        // Ресиверы Razer могут ответить нулём, когда сама мышь спит.
+        if (rawLevel == 0) return false;
+        std::uint8_t status = 0;
+        outData.batteryLevel = (rawLevel * 100 + 127) / 255;
+        outData.isCharging = read(transaction, 0x84, status) && status == 1;
+        return true;
     }
     return false;
 }
@@ -473,19 +519,18 @@ bool BekenStatusProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
 
     const uint16_t pid = attr.ProductID;
 
-    // Кабельный режим: своего уровня заряда Windows здесь не отдаёт (нет
-    // коллекции 0x000A), но сам факт FA61 означает «на проводе/зарядке».
-    // Показываем последний известный беспроводной уровень и флаг зарядки —
-    // так же, как официальная программа помечает проводной режим.
+    // Само появление кабельного интерфейса сообщает только тип подключения.
     if (caps.UsagePage == 0x000B) {
         constexpr ULONGLONG kCachedLevelTtlMs = 24ull * 60 * 60 * 1000;
         if (pid != 0xFA61) return false;
 
         int level = -1;
+        std::uint64_t measuredAt = 0;
         if (m_cache.level >= 0 &&
-            (m_cache.pid == 0xFA60 || m_cache.pid == 0xFA61) &&
+            m_cache.pid == 0xFA60 && (m_cache.model == 0x10 || m_cache.model == 0x85) &&
             GetTickCount64() - m_cache.tick <= kCachedLevelTtlMs) {
             level = m_cache.level;
+            measuredAt = m_cache.measuredAtUnixMs;
         } else {
             // Виджет могли запустить уже с подключённым кабелем: в FA61
             // уровня нет, поэтому берём последний уровень X6 из постоянного
@@ -494,18 +539,16 @@ bool BekenStatusProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
             const std::uint64_t lastSuccess = AppState::Instance().LastSuccessUnixMs();
             const std::uint64_t now = NowUnixMs();
             if (cached.hasData && cached.batteryLevel >= 0 &&
-                cached.deviceName.find(L"X6") != std::wstring::npos &&
+                cached.deviceName == L"Attack Shark X6" &&
                 lastSuccess != 0 && now >= lastSuccess &&
                 now - lastSuccess <= kCachedLevelTtlMs) {
                 level = cached.batteryLevel;
+                measuredAt = lastSuccess;
             }
         }
-        if (level < 0) return false;
-
         outData.batteryLevel = level;
-        outData.isCharging = true;
-        outData.voltageMv = -1;
-        outData.hasData = true;
+        outData.levelFromCache = true;
+        outData.cachedLevelUnixMs = measuredAt;
         outData.deviceName = L"Attack Shark X6";
         return true;
     }
@@ -523,22 +566,23 @@ bool BekenStatusProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
         }
     };
     auto accept = [&](const BekenStatusProtocol::Reading& reading, uint8_t model) -> bool {
-        if (m_cache.pid != pid) m_cache = Cache{ pid };
+        if (m_cache.sourceId != outData.sourceId || m_cache.pid != pid || m_cache.model != model) {
+            m_cache = Cache{};
+            m_cache.pid = pid;
+            m_cache.sourceId = outData.sourceId;
+            m_cache.model = model;
+        }
         if (reading.level >= 0) {
             m_cache.level = reading.level;
-            m_cache.charging = reading.charging;
             m_cache.tick = GetTickCount64();
-        } else if (m_cache.level >= 0) {
-            // Кадр «на кабеле» без уровня: оставляем последний известный, но
-            // продлеваем свежесть — мышь жива и говорит.
-            m_cache.charging = reading.charging;
-            m_cache.tick = GetTickCount64();
+            m_cache.measuredAtUnixMs = NowUnixMs();
         }
-        if (m_cache.level < 0) return false;
 
-        m_cache.model = model;
+        m_cache.charging = reading.charging;
         outData.batteryLevel = m_cache.level;
         outData.isCharging = m_cache.charging;
+        outData.levelFromCache = reading.level < 0;
+        outData.cachedLevelUnixMs = outData.levelFromCache ? m_cache.measuredAtUnixMs : 0;
         outData.voltageMv = -1;
         outData.hasData = true;
         outData.deviceName = modelName(pid, model);
@@ -559,11 +603,14 @@ bool BekenStatusProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
     }
 
     // Свежий кадр не пришёл (мышь спит или мы между кадрами): показываем
-    // последний известный уровень, но не дольше 90 с — потом плитка гаснет.
-    if (m_cache.pid == pid && m_cache.level >= 0 &&
+    // последний известный уровень с исходным временем измерения.
+    if (m_cache.sourceId == outData.sourceId && m_cache.pid == pid && m_cache.level >= 0 &&
         GetTickCount64() - m_cache.tick <= 90000) {
         outData.batteryLevel = m_cache.level;
         outData.isCharging = m_cache.charging;
+        outData.chargingFromCache = true;
+        outData.levelFromCache = true;
+        outData.cachedLevelUnixMs = m_cache.measuredAtUnixMs;
         outData.voltageMv = -1;
         outData.hasData = true;
         outData.deviceName = modelName(pid, m_cache.model);
@@ -573,7 +620,8 @@ bool BekenStatusProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
 }
 
 // --- CompxNordicProvider ---
-bool CompxNordicProvider::Match(uint16_t vid, uint16_t) const noexcept {
+bool CompxNordicProvider::Match(uint16_t vid, uint16_t pid) const noexcept {
+    if (BekenStatusProvider{}.Match(vid, pid)) return false;
     // Compx/Nordic-ресиверы: VXE/ATK, часть Attack Shark, VGN, Glorious и др.
     return vid == 0x258A || vid == 0x24AE || vid == 0x093A || vid == 0x1915 ||
            vid == 0x2BA2 || vid == 0x3554 || vid == 0x25A7 || vid == 0x25A8 ||
@@ -610,7 +658,7 @@ bool CompxNordicProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
                 }
             }
             if (buf.size() >= 16) {
-                std::fill(buf.begin(), buf.end(), 0);
+                std::fill(buf.begin(), buf.end(), std::uint8_t{0});
                 buf[0] = 0x04;
                 if (HidD_GetFeature(hDev, buf.data(), 16) &&
                     buf[1] > 0 && buf[1] <= 100) {
@@ -648,7 +696,10 @@ bool CompxNordicProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
     DeviceTelemetry first;
     if (!readOnce(first)) return false;
     DeviceTelemetry second;
-    if (!readOnce(second) || second.batteryLevel != first.batteryLevel) return false;
+    if (!readOnce(second) || second.batteryLevel != first.batteryLevel ||
+        second.isCharging != first.isCharging) return false;
+    // У эвристического формата нет подтверждённого поля состояния зарядки.
+    first.isCharging = false;
     outData = std::move(first);
     return true;
 }
@@ -686,8 +737,9 @@ const wchar_t* RedSquareProvider::ModelName(uint16_t vid, uint16_t pid) noexcept
 bool RedSquareProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTelemetry& outData) {
     HIDD_ATTRIBUTES attr{ sizeof(HIDD_ATTRIBUTES) };
     const bool haveAttributes = HidD_GetAttributes(hDev, &attr) != FALSE;
-    if (haveAttributes && attr.ProductID != m_devicePid) {
+    if (outData.sourceId != m_deviceSource || (haveAttributes && attr.ProductID != m_devicePid)) {
         // Другое устройство — протокол может отличаться.
+        m_deviceSource = outData.sourceId;
         m_devicePid = attr.ProductID;
         m_command = BatteryCommand::Unknown;
         m_cachedCommandFailures = 0;
@@ -899,52 +951,15 @@ bool RedSquareProvider::QueryFeatureBattery(HANDLE hDev, const HIDP_CAPS& caps, 
     return true;
 }
 
-// --- BluetoothProvider ---
-bool BluetoothProvider::Query(DeviceTelemetry& outData) {
-    HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidBth, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (hDevInfo == INVALID_HANDLE_VALUE) return false;
-    SP_DEVINFO_DATA devInfoData = { sizeof(SP_DEVINFO_DATA) };
-
-    DeviceTelemetry best;
-    bool found = false;
-
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devInfoData); ++i) {
-        uint8_t batVal = 0; DWORD propSize = sizeof(batVal);
-        if (!SetupDiGetDevicePropertyW(hDevInfo, &devInfoData, &kPkeyBatteryLevel, nullptr, &batVal, sizeof(batVal), &propSize, 0)) continue;
-        // 0 — это честный «разряжен», а не «нет данных»: свойство батареи
-        // существует только у устройств с батареей.
-        if (batVal > 100) continue;
-
-        DeviceTelemetry candidate;
-        std::array<WCHAR, 128> name{};
-        if (SetupDiGetDeviceRegistryPropertyW(hDevInfo, &devInfoData, SPDRP_FRIENDLYNAME, nullptr, reinterpret_cast<PBYTE>(name.data()), sizeof(name), nullptr))
-            candidate.deviceName = name.data();
-
-        // Аудиоустройства (AirPods, наушники, колонки) — не мышь. У AirPods есть
-        // отдельная плитка; если брать их здесь, спящая мышь подменялась бы
-        // наушниками. Bluetooth-мышь под это правило не попадает.
-        if (LooksLikeAudioDevice(candidate.deviceName)) continue;
-
-        candidate.batteryLevel = batVal;
-        candidate.isCharging = false;
-        best = std::move(candidate);
-        found = true;
-        break;
-    }
-
-    SetupDiDestroyDeviceInfoList(hDevInfo);
-    if (!found) return false;
-    outData = std::move(best);
-    return true;
-}
-
 // --- PnpBatteryProvider ---
 bool PnpBatteryProvider::Query(DeviceTelemetry& outData) {
     DeviceTelemetry best;
     int bestScore = -1;
+    const auto selected = AppState::Instance().GetTelemetry();
 
-    const auto scanClass = [&best, &bestScore](const GUID& classGuid, DWORD flags) {
-        HDEVINFO set = SetupDiGetClassDevsW(&classGuid, nullptr, nullptr, flags);
+    const auto scan = [&](const GUID* classGuid, const wchar_t* enumerator, bool mouseClass) {
+        HDEVINFO set = SetupDiGetClassDevsW(classGuid, enumerator, nullptr,
+                                            DIGCF_PRESENT | (classGuid ? 0 : DIGCF_ALLCLASSES));
         if (set == INVALID_HANDLE_VALUE) return;
 
         SP_DEVINFO_DATA info{ sizeof(SP_DEVINFO_DATA) };
@@ -952,8 +967,8 @@ bool PnpBatteryProvider::Query(DeviceTelemetry& outData) {
             if (PollAbort::Requested()) break;
             DEVPROPTYPE type = 0;
             DWORD needed = 0;
-            if (!SetupDiGetDevicePropertyW(set, &info, &kPkeyBatteryLevel, &type, nullptr, 0, &needed, 0) ||
-                needed == 0) {
+            if (SetupDiGetDevicePropertyW(set, &info, &kPkeyBatteryLevel, &type, nullptr, 0, &needed, 0) ||
+                GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0 || needed > sizeof(DWORD)) {
                 continue;
             }
             std::vector<BYTE> raw(needed);
@@ -981,19 +996,19 @@ bool PnpBatteryProvider::Query(DeviceTelemetry& outData) {
                                                   nullptr)) {
                 name = friendly;
             }
-            if (LooksLikeAudioDevice(name) || LooksLikeNonMouse(name)) continue;
-            // Имя ресивера не должно попадать на плитку как модель мыши.
-            if (LooksLikeReceiverName(name)) name.clear();
-
-            const int score = MouseNameScore(name);
-            // Ноль у ресивера или безымянного устройства — это «нет данных», а
-            // не разряженная мышь: иначе плитка переключается на «USB Receiver».
-            // Настоящий 0 % принимаем только у устройства, явно похожего на мышь.
-            if (level == 0 && score < 3) continue;
+            if (LooksLikeAudioDevice(name) || LooksLikeNonMouse(name) || LooksLikeReceiverName(name)) continue;
+            int score = mouseClass ? 4 : MouseNameScore(name);
+            if (score == 0) continue;
+            wchar_t instanceId[512]{};
+            if (!SetupDiGetDeviceInstanceIdW(set, &info, instanceId,
+                                             static_cast<DWORD>(std::size(instanceId)), nullptr)) continue;
+            std::wstring sourceId = std::wstring(L"pnp:") + instanceId;
+            if (selected.sourceId == sourceId) score += 10;
             if (score <= bestScore) continue;
 
             bestScore = score;
             best.deviceName = name;
+            best.sourceId = std::move(sourceId);
             best.batteryLevel = level;
             best.isCharging = false;
             best.voltageMv = -1;
@@ -1002,8 +1017,10 @@ bool PnpBatteryProvider::Query(DeviceTelemetry& outData) {
         SetupDiDestroyDeviceInfoList(set);
     };
 
-    scanClass(kGuidHidClass, DIGCF_PRESENT);
-    scanClass(kGuidBth, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    scan(&kGuidMouseClass, nullptr, true);
+    scan(&kGuidHidClass, nullptr, false);
+    scan(nullptr, L"BTHENUM", false);
+    scan(nullptr, L"BTHLEDEVICE", false);
 
     if (bestScore < 0) return false;
     outData = std::move(best);

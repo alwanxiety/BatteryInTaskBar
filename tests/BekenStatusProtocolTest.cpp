@@ -80,7 +80,7 @@ int main() {
     {
         const auto frame = Frame({ 0x03, 0x85, 0x40, 0x02, 0x64 });  // 100 %, заряжено
         Reading reading;
-        Check(Parse(0xFA60, frame, reading) && reading.level == 100 && reading.charging,
+        Check(Parse(0xFA60, frame, reading) && reading.level == 100 && !reading.charging,
               "X6 model: full frame");
     }
     {
@@ -141,7 +141,7 @@ int main() {
         const auto frame = Frame({ 0x03, 0x55, 0x40, 0x02, 0x00 });
         Reading reading;
         Check(Parse(0xFA60, frame, reading), "X11: full frame accepted");
-        Check(reading.level == 100 && reading.charging, "X11: full = 100% charging");
+        Check(reading.level == 100 && !reading.charging, "X11: full = 100% without active charging");
     }
     ExpectRejected(0xFA60, Frame({ 0x03, 0x55, 0x40, 0x01, 0x00 }),
                    "X11: zero level rejected");

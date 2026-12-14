@@ -5,6 +5,8 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <winhttp.h>
+#include <wintrust.h>
+#include <softpub.h>
 #include <winver.h>
 #include <algorithm>
 #include <array>
@@ -21,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "core/AppPaths.h"
 #include "core/Localization.h"
@@ -262,32 +265,6 @@ std::wstring InstalledAppVersion() {
                HIWORD(version->dwFileVersionLS),
                LOWORD(version->dwFileVersionLS));
     return text;
-}
-
-bool EnsureDirectory(const std::wstring& path) {
-    if (path.empty()) return false;
-    std::wstring current;
-    for (std::size_t i = 0; i < path.size(); ++i) {
-        current.push_back(path[i]);
-        if ((path[i] == L'\\' || i + 1 == path.size()) && current.size() > 3) {
-            CreateDirectoryW(current.c_str(), nullptr);
-        }
-    }
-    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-}
-
-std::wstring SanitizeTag(const std::wstring& tag) {
-    std::wstring result;
-    for (const wchar_t c : tag) {
-        if ((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') ||
-            (c >= L'A' && c <= L'Z') || c == L'.' || c == L'-' || c == L'_') {
-            result.push_back(c);
-        } else {
-            result.push_back(L'_');
-        }
-        if (result.size() >= 64) break;
-    }
-    return result.empty() ? std::wstring(L"latest") : result;
 }
 
 bool ReadTextFileUtf8(const std::wstring& path, std::string& text,
@@ -915,6 +892,12 @@ bool DownloadAsset(const std::wstring& testDir, const ReleaseInfo& info,
         }
         return true;
     }
+    constexpr std::wstring_view kAssetPrefix =
+        L"https://github.com/alwanxiety/BatteryInTaskBar/releases/download/";
+    if (!asset->url.starts_with(kAssetPrefix)) {
+        error = L"Unexpected GitHub release asset URL";
+        return false;
+    }
     return HttpGetFile(asset->url, destination, error);
 }
 
@@ -1049,21 +1032,28 @@ bool CanWriteInstallDirectory(const std::wstring& directory,
     return true;
 }
 
+struct FileReplacement {
+    const wchar_t* name;
+    std::wstring backup;
+    bool hadOriginal = false;
+    bool replaced = false;
+};
+
 bool ReplaceWithBackup(const std::wstring& directory,
-                       const std::wstring& staging, const wchar_t* name,
+                       const std::wstring& staging, FileReplacement& file,
                        std::wstring& error) {
+    const auto name = file.name;
     const std::wstring target = directory + name;
     const std::wstring staged = staging + L"\\" + name;
-    const std::wstring backup = target + kBackupSuffix;
 
     if (!FileExists(staged)) {
         error = FormatText(L"%ls: staged file not found", name);
         return false;
     }
 
-    DeleteFileW(backup.c_str());
-    if (FileExists(target) &&
-        !CopyFileW(target.c_str(), backup.c_str(), FALSE)) {
+    file.hadOriginal = FileExists(target);
+    file.backup = staged + kBackupSuffix;
+    if (file.hadOriginal && !CopyFileW(target.c_str(), file.backup.c_str(), TRUE)) {
         error = FormatText(L"%ls: backup: %ls", name,
                            Win32ErrorText(GetLastError()).c_str());
         return false;
@@ -1072,24 +1062,54 @@ bool ReplaceWithBackup(const std::wstring& directory,
     for (int attempt = 0; attempt < 12; ++attempt) {
         if (MoveFileExW(staged.c_str(), target.c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            file.replaced = true;
             return true;
         }
         Sleep(250);
     }
 
     error = FormatText(L10n::Get(Str::UpdateFileBusy), name);
-    if (FileExists(backup)) {
-        MoveFileExW(backup.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
-    }
+    // Неудачное перемещение не заменило оригинал.
+    if (file.hadOriginal) DeleteFileW(file.backup.c_str());
     return false;
 }
 
-void RestoreBackup(const std::wstring& directory, const wchar_t* name) {
-    const std::wstring target = directory + name;
-    const std::wstring backup = target + kBackupSuffix;
-    if (FileExists(backup)) {
-        MoveFileExW(backup.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+bool RestoreBackup(const std::wstring& directory, const FileReplacement& file,
+                   std::wstring& detail) {
+    if (!file.replaced) return true;
+    const std::wstring target = directory + file.name;
+    DWORD lastError = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        const BOOL restored = file.hadOriginal
+            ? MoveFileExW(file.backup.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+            : DeleteFileW(target.c_str());
+        if (restored) return true;
+        lastError = GetLastError();
+        if (!file.hadOriginal && lastError == ERROR_FILE_NOT_FOUND) return true;
+        if (attempt < 11) Sleep(250);
     }
+    const auto reason = Win32ErrorText(lastError);
+    detail += FormatText(L"\nRollback failed for %ls: %ls", file.name, reason.c_str());
+    if (file.hadOriginal) detail += L"\nBackup retained at " + file.backup;
+    return false;
+}
+
+LONG ExecutableTrustStatus(const std::wstring& path) {
+    WINTRUST_FILE_INFO file{};
+    file.cbStruct = sizeof(file);
+    file.pcwszFilePath = path.c_str();
+    WINTRUST_DATA data{};
+    data.cbStruct = sizeof(data);
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.pFile = &file;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG status = WinVerifyTrust(nullptr, &action, &data);
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &action, &data);
+    return status;
 }
 
 bool StartInjector(const std::wstring& directory, std::wstring& error) {
@@ -1124,11 +1144,6 @@ bool WaitForWidgetStart(DWORD timeoutMs) {
     return false;
 }
 
-void RemoveBackup(const std::wstring& directory, const wchar_t* name) {
-    const std::wstring backup = directory + name + kBackupSuffix;
-    DeleteFileW(backup.c_str());
-}
-
 // --- Установка -------------------------------------------------------------
 
 using ProgressFn = std::function<void(const std::wstring&)>;
@@ -1152,23 +1167,32 @@ bool ApplyUpdate(const std::wstring& installDir, const ReleaseInfo& release,
                  bool noStop, bool noStart, ProgressFn progress,
                  std::wstring& error) {
     const std::wstring testDir = TestReleaseDirectory();
-    if (!CanWriteInstallDirectory(installDir, error)) return false;
-
-    const std::wstring dataDir = AppPaths::DataDirectory();
-    if (dataDir.empty()) {
-        error = L"data directory is unavailable";
+    if (!testDir.empty() && (!noStop || !noStart)) {
+        error = L"Local update fixtures require --no-stop and --no-start";
         return false;
     }
+    if (!CanWriteInstallDirectory(installDir, error)) return false;
+
     const std::wstring staging =
-        dataDir + L"\\update\\" + SanitizeTag(release.version);
-    if (!EnsureDirectory(staging)) {
+        installDir + L".update-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    if (!CreateDirectoryW(staging.c_str(), nullptr)) {
         error = L"could not create the update directory";
         return false;
     }
 
-    for (const wchar_t* name : { kDllName, kInjectorName, kChecksumsName }) {
-        DeleteFileW((staging + L"\\" + name).c_str());
-    }
+    struct StagingCleanup {
+        const std::wstring& path;
+        ~StagingCleanup() noexcept {
+            try {
+                for (const wchar_t* name : { kDllName, kInjectorName, kChecksumsName }) {
+                    DeleteFileW((path + L"\\" + name).c_str());
+                }
+                RemoveDirectoryW(path.c_str());
+            } catch (...) {
+            }
+        }
+    } cleanup{staging};
 
     Report(progress, L10n::Get(Str::UpdateDownloading), kChecksumsName);
     if (!DownloadAsset(testDir, release, kChecksumsName,
@@ -1190,6 +1214,11 @@ bool ApplyUpdate(const std::wstring& installDir, const ReleaseInfo& release,
     }
 
     Report(progress, L"%ls", L10n::Get(Str::UpdateVerifying));
+    // Прежние официальные выпуски без подписи обновляются по HTTPS и SHA256.
+    // Для подписанной установки обязательно проверяем подпись новых файлов.
+    const bool unsignedInstall = testDir.empty() &&
+        ExecutableTrustStatus(installDir + kDllName) == TRUST_E_NOSIGNATURE &&
+        ExecutableTrustStatus(installDir + kInjectorName) == TRUST_E_NOSIGNATURE;
     for (const wchar_t* name : { kDllName, kInjectorName }) {
         const auto found = sums.find(name);
         if (found == sums.end()) {
@@ -1202,23 +1231,25 @@ bool ApplyUpdate(const std::wstring& installDir, const ReleaseInfo& release,
             error = FormatText(L10n::Get(Str::UpdateChecksumMismatch), name);
             return false;
         }
+        if (testDir.empty()) {
+            const LONG trust = ExecutableTrustStatus(staging + L"\\" + name);
+            if (trust != ERROR_SUCCESS && !(unsignedInstall && trust == TRUST_E_NOSIGNATURE)) {
+                error = FormatText(L"%ls: signature verification failed (0x%08lX)",
+                                   name, static_cast<unsigned long>(trust));
+                return false;
+            }
+        }
         LogLine(L"checksum ok: %ls %ls", name, actual.c_str());
     }
 
-    RemoveBackup(installDir, kDllName);
-    RemoveBackup(installDir, kInjectorName);
-
     bool stopped = false;
-    bool dllReplaced = false;
-    bool injectorReplaced = false;
+    FileReplacement dll{ kDllName };
+    FileReplacement injector{ kInjectorName };
 
-    auto rollback = [&] {
-        if (dllReplaced) RestoreBackup(installDir, kDllName);
-        if (injectorReplaced) RestoreBackup(installDir, kInjectorName);
-        dllReplaced = false;
-        injectorReplaced = false;
-        RemoveBackup(installDir, kDllName);
-        RemoveBackup(installDir, kInjectorName);
+    auto rollback = [&](std::wstring& detail) {
+        const bool restoredInjector = RestoreBackup(installDir, injector, detail);
+        const bool restoredDll = RestoreBackup(installDir, dll, detail);
+        return restoredInjector && restoredDll;
     };
 
     auto restartOldWidget = [&](std::wstring& detail) {
@@ -1235,9 +1266,8 @@ bool ApplyUpdate(const std::wstring& installDir, const ReleaseInfo& release,
     };
 
     auto failAfterStop = [&](const std::wstring& failure) {
-        rollback();
         std::wstring detail = failure;
-        if (stopped && !noStart) restartOldWidget(detail);
+        if (rollback(detail) && stopped && !noStart) restartOldWidget(detail);
         error = detail;
         return false;
     };
@@ -1249,14 +1279,12 @@ bool ApplyUpdate(const std::wstring& installDir, const ReleaseInfo& release,
     }
 
     Report(progress, L"%ls", L10n::Get(Str::UpdateInstalling));
-    if (!ReplaceWithBackup(installDir, staging, kDllName, error)) {
+    if (!ReplaceWithBackup(installDir, staging, dll, error)) {
         return failAfterStop(error);
     }
-    dllReplaced = true;
-    if (!ReplaceWithBackup(installDir, staging, kInjectorName, error)) {
+    if (!ReplaceWithBackup(installDir, staging, injector, error)) {
         return failAfterStop(error);
     }
-    injectorReplaced = true;
 
     if (!noStart) {
         Report(progress, L"%ls", L10n::Get(Str::UpdateRestarting));
@@ -1265,17 +1293,15 @@ bool ApplyUpdate(const std::wstring& installDir, const ReleaseInfo& release,
         }
         if (!WaitForWidgetStart(kWatcherStartTimeoutMs)) {
             LogLine(L"widget did not start after update");
-            StopRunningApp(error);
             std::wstring detail = L10n::Get(Str::UpdateWidgetStartFailed);
-            rollback();
-            if (stopped) restartOldWidget(detail);
-            error = detail;
-            return false;
+            std::wstring stopError;
+            if (!StopRunningApp(stopError)) detail += L"\n" + stopError;
+            return failAfterStop(detail);
         }
     }
 
-    RemoveBackup(installDir, kDllName);
-    RemoveBackup(installDir, kInjectorName);
+    if (dll.hadOriginal) DeleteFileW(dll.backup.c_str());
+    if (injector.hadOriginal) DeleteFileW(injector.backup.c_str());
     LogLine(L"update installed: %ls", release.version.c_str());
     return true;
 }
@@ -1309,7 +1335,7 @@ int RunSilentCheck() {
          : (result == CheckResult::Error ? 2 : 0);
 }
 
-int RunSilentInstall() {
+int RunSilentInstall(bool noStop, bool noStart) {
     HANDLE installMutex = CreateMutexW(nullptr, FALSE, kUpdaterMutexName);
     if (!installMutex) return 2;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1317,9 +1343,15 @@ int RunSilentInstall() {
         return 0;
     }
 
+    const bool isolatedTest = noStop && noStart && !TestReleaseDirectory().empty();
     ReleaseInfo release;
     std::wstring error;
     const CheckResult result = CheckLatestRelease(release, error);
+    if (isolatedTest && result != CheckResult::Available) {
+        LogLine(L"test install: %ls", result == CheckResult::Error ? error.c_str() : L"up to date");
+        CloseHandle(installMutex);
+        return result == CheckResult::Error ? 2 : 0;
+    }
     if (result != CheckResult::Available) {
         UpdateState::Info state;
         state.checkedAtUnixMs = NowUnixMs();
@@ -1334,8 +1366,13 @@ int RunSilentInstall() {
     }
 
     const bool ok = ApplyUpdate(
-        ModuleDirectory(), release, false, false,
+        ModuleDirectory(), release, isolatedTest, isolatedTest,
         [](const std::wstring&) {}, error);
+    if (isolatedTest) {
+        LogLine(L"test install: %ls", ok ? L"success" : error.c_str());
+        CloseHandle(installMutex);
+        return ok ? 0 : 2;
+    }
 
     UpdateState::Info state;
     state.checkedAtUnixMs = NowUnixMs();
@@ -1652,7 +1689,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             g_noStart ? 1 : 0, silentCheck ? 1 : 0, silentInstall ? 1 : 0);
 
     if (silentCheck) return RunSilentCheck();
-    if (silentInstall) return RunSilentInstall();
+    if (silentInstall) return RunSilentInstall(g_noStop, g_noStart);
 
     HANDLE instanceMutex = CreateMutexW(nullptr, FALSE, kUpdaterMutexName);
     if (!instanceMutex) return 1;
