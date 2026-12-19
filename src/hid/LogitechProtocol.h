@@ -39,7 +39,8 @@ inline bool MatchesReply(std::span<const std::uint8_t> request,
 }
 
 inline bool IsUnifiedCharging(std::uint8_t status) {
-    return status == 1 || status == 2;
+    // HID++ BatteryStatus: 4 — SLOW_RECHARGE, а не ошибка; 5/6 — invalid/thermal.
+    return status == 1 || status == 2 || status == 4;
 }
 
 inline bool IsLegacyCharging(std::uint8_t status) {

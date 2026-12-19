@@ -76,7 +76,9 @@ int MouseNameScore(const std::wstring& name) {
                                   L"deathadder", L"basilisk", L"magic mouse" }) {
         if (ContainsNoCase(name, model)) return 2;
     }
-    return 0;
+    // Имя модели не обязано содержать слово mouse (Razer Naga, G502, Model O).
+    // Не-мышиные типы отсеиваются вызывающим кодом до scoring.
+    return 1;
 }
 
 constexpr DEVPROPKEY kPkeyBatteryLevel = {
@@ -546,10 +548,13 @@ bool BekenStatusProvider::Query(HANDLE hDev, const HIDP_CAPS& caps, DeviceTeleme
                 measuredAt = lastSuccess;
             }
         }
+        if (level < 0) return false;
         outData.batteryLevel = level;
         outData.levelFromCache = true;
         outData.cachedLevelUnixMs = measuredAt;
         outData.deviceName = L"Attack Shark X6";
+        // FA61 — кабельный режим; без процента не считаем HID-ответ успешным.
+        outData.isCharging = true;
         return true;
     }
 
@@ -996,8 +1001,10 @@ bool PnpBatteryProvider::Query(DeviceTelemetry& outData) {
                                                   nullptr)) {
                 name = friendly;
             }
-            if (LooksLikeAudioDevice(name) || LooksLikeNonMouse(name) || LooksLikeReceiverName(name)) continue;
-            int score = mouseClass ? 4 : MouseNameScore(name);
+            if (LooksLikeAudioDevice(name) || LooksLikeNonMouse(name)) continue;
+            const bool receiver = LooksLikeReceiverName(name);
+            if (receiver) name.clear();
+            int score = mouseClass ? 4 : (receiver ? 2 : MouseNameScore(name));
             if (score == 0) continue;
             wchar_t instanceId[512]{};
             if (!SetupDiGetDeviceInstanceIdW(set, &info, instanceId,

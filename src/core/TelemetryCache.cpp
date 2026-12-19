@@ -72,6 +72,10 @@ void TelemetryCache::Restore() {
 
     const std::uint64_t now = NowUnixMs();
 
+    DWORD cacheVersion = 0;
+    const bool currentVersion =
+        ReadDword(key, L"Version", cacheVersion) && cacheVersion >= 4;
+
     std::uint64_t mouseSuccess = 0;
     std::uint64_t levelChangedAt = 0;
     DWORD hidppFeature = 0;
@@ -79,7 +83,8 @@ void TelemetryCache::Restore() {
     DWORD charging = 0;
     DWORD voltage = static_cast<DWORD>(-1);
     DWORD hasData = 0;
-    if (ReadQword(key, L"MouseLastSuccess", mouseSuccess) &&
+    if (currentVersion &&
+        ReadQword(key, L"MouseLastSuccess", mouseSuccess) &&
         ReadDword(key, L"MouseLevel", level) && level <= 100 &&
         ReadDword(key, L"MouseHasData", hasData) && hasData != 0 &&
         mouseSuccess != 0 && now >= mouseSuccess && (now - mouseSuccess) <= kMaxAgeMs) {
@@ -102,8 +107,8 @@ void TelemetryCache::Restore() {
         if (validHidppFeature) telemetry.hidppBatteryFeature = static_cast<std::uint16_t>(hidppFeature);
         telemetry.hasData = true;
         // Метка «когда заряд последний раз менялся» переживает перезапуск
-        // Explorer: иначе «(?)» никогда бы не появился у тех, кто часто
-        // перезапускает оболочку.
+        // Explorer: иначе «(?)» в контекстном меню никогда бы не появился у тех,
+        // кто часто перезапускает оболочку.
         ReadQword(key, L"MouseLevelChangedAt", levelChangedAt);
         // Старые снимки Logitech без кода команды могли содержать сглаженный
         // процент или оценку по напряжению после таймаута прямого запроса.

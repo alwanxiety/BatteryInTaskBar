@@ -43,6 +43,8 @@ constexpr DWORD kIdleScanPeriodMs = 120000;
 // должна идти не реже полутора минут. Это старая стабильная схема без мигания.
 constexpr std::uint64_t kAdvertFallbackMs = 90000;
 constexpr std::uint64_t kGattAfterMs = 5 * 60 * 1000;
+constexpr std::uint64_t kStaleConnectedMs = 30 * 60 * 1000;
+constexpr std::uint64_t kGattConnectedFallbackMs = kGattAfterMs + kAdvertFallbackMs;
 constexpr ULONGLONG kGattRetryMs = 60 * 1000;
 // Ограничение на карту адресов: в отчёте не нужен весь эфир.
 constexpr std::size_t kMaxAdvertRecords = 48;
@@ -590,13 +592,20 @@ struct AirPodsMonitor::Impl {
                 // Bluetooth-подключения. Реклама обновляет заряд, но не может
                 // ни спрятать, ни показать плитку — поэтому нет мерцания.
                 telemetry.connected = AnyHeadsetConnectedLocked();
+                if (telemetry.connected && lastAdvertUnixMs != 0 &&
+                    now >= lastAdvertUnixMs &&
+                    (now - lastAdvertUnixMs) > kStaleConnectedMs) {
+                    // Windows иногда не замечает отключение наушников:
+                    // не показываем «подключено» вечно без единой рекламы.
+                    telemetry.connected = false;
+                }
             } else {
                 // Вотчер не поднялся — старая стабильная схема по рекламе.
                 telemetry.connected =
                     (lastAdvertUnixMs != 0 && now >= lastAdvertUnixMs &&
                      (now - lastAdvertUnixMs) <= kAdvertFallbackMs) ||
                     (lastGattOkMs != 0 && now >= lastGattOkMs &&
-                     (now - lastGattOkMs) <= kAdvertFallbackMs);
+                     (now - lastGattOkMs) <= kGattConnectedFallbackMs);
             }
         }
         AppState::Instance().UpdateAirPods(telemetry);
@@ -619,6 +628,8 @@ struct AirPodsMonitor::Impl {
             now - lastSuccessUnixMs < kAdvertFallbackMs) return false;
 
         batteryAddress = address;
+        lastAppleAddress = address;
+        deviceName.clear();
         leftLevel = rightLevel = caseLevel = -1;
         leftCharging = rightCharging = caseCharging = false;
         leftSeenMs = rightSeenMs = caseSeenMs = 0;
@@ -710,7 +721,7 @@ struct AirPodsMonitor::Impl {
             caseCharging = false;
             any = true;
         }
-        if (LooksLikeHeadsetName(name)) {
+        if (!name.empty()) {
             deviceName = name;
         }
         if (!any) return;
@@ -775,12 +786,13 @@ struct AirPodsMonitor::Impl {
         deviceList = std::move(records);
         pairedAppleAddress = 0;
         for (const DeviceRecord& record : deviceList) {
-            if (record.address != 0 && LooksLikeHeadsetName(record.name)) {
-                if (pairedAppleAddress == 0) pairedAppleAddress = record.address;
-                if (record.address == lastAppleAddress) {
-                    pairedAppleAddress = record.address;
-                    break;
-                }
+            if (record.address == 0) continue;
+            if (record.address == lastAppleAddress) {
+                pairedAppleAddress = record.address;
+                break;
+            }
+            if (pairedAppleAddress == 0 && LooksLikeHeadsetName(record.name)) {
+                pairedAppleAddress = record.address;
             }
         }
     }

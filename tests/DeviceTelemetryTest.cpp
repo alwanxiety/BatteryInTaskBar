@@ -81,8 +81,9 @@ int main() {
     reply[3] = 0x16;
     Check(!LogitechProtocol::MatchesReply(request, reply), "reject a reply for a different client");
     Check(LogitechProtocol::IsUnifiedCharging(1) && LogitechProtocol::IsUnifiedCharging(2) &&
-          !LogitechProtocol::IsUnifiedCharging(3) && !LogitechProtocol::IsUnifiedCharging(4),
-          "HID++ unified full and error states do not charge");
+          LogitechProtocol::IsUnifiedCharging(4) && !LogitechProtocol::IsUnifiedCharging(3) &&
+          !LogitechProtocol::IsUnifiedCharging(5) && !LogitechProtocol::IsUnifiedCharging(6),
+          "HID++ unified charging includes slow recharge and excludes full/errors");
     Check(!LogitechProtocol::IsLegacyCharging(3) && LogitechProtocol::IsLegacyCharging(4),
           "HID++ legacy full and slow charging have different meanings");
 

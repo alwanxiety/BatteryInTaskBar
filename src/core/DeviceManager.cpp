@@ -32,7 +32,6 @@ bool DeviceManager::EnumerateCandidates() {
     const std::size_t previousCount = m_candidates.size();
     const bool hadEnumeration = m_lastEnumerationTick != 0;
     std::vector<Candidate> candidates;
-    m_lastEnumerationTick = GetTickCount64();
 
     GUID hidGuid{};
     HidD_GetHidGuid(&hidGuid);
@@ -109,6 +108,7 @@ bool DeviceManager::EnumerateCandidates() {
     SetupDiDestroyDeviceInfoList(devInfo);
     if (!complete) return false;
     m_candidates = std::move(candidates);
+    m_lastEnumerationTick = GetTickCount64();
 
     std::stable_sort(m_candidates.begin(), m_candidates.end(),
                      [](const Candidate& a, const Candidate& b) { return a.priority < b.priority; });
@@ -190,7 +190,7 @@ bool DeviceManager::Poll(DeviceTelemetry& outTelemetry, bool forceRescan,
         if (candidateTelemetry.sourceId.empty()) candidateTelemetry.sourceId = interfaceId;
         if (ok && !m_lastGoodPath.empty() && candidateTelemetry.sourceId != selected.sourceId &&
             (selected.deviceName.empty() || candidateTelemetry.deviceName != selected.deviceName) &&
-            !(candidate.path == m_lastGoodPath && candidate.priority < m_lastGoodProvider)) {
+            !(candidate.path == m_lastGoodPath && candidate.priority <= m_lastGoodProvider)) {
             ok = false;
             failure = PollAttempt::Failure::DifferentDevice;
         }

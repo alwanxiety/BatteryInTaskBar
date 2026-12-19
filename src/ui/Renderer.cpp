@@ -273,16 +273,17 @@ void Renderer::DrawMouseCard(const D2D1_RECT_F& card, const DeviceTelemetry& tel
     std::wstring subStr;
     if (!hasData) {
         subStr = L10n::Get(Str::SubSearching);
-    } else if (telemetry.isCharging) {
-        subStr = L10n::Get(Str::SubCharging);
     } else if (telemetry.lastKnownLevel) {
         subStr = L10n::Get(Str::SubLastKnown);
+        if (telemetry.isCharging) {
+            subStr += L" · ";
+            subStr += L10n::Get(Str::SubCharging);
+        }
+    } else if (telemetry.isCharging) {
+        subStr = L10n::Get(Str::SubCharging);
     } else {
         subStr = L10n::Get(Str::SubConnected);
     }
-    // Маркер «заряд не менялся» переносим на вторую строку: в первой он
-    // отбирал место у имени модели.
-    if (hasLevel && telemetry.levelStale) subStr += L" (?)";
 
     m_renderTarget->DrawText(subStr.c_str(), static_cast<UINT32>(subStr.length()), m_textFormatSub.Get(),
         D2D1::RectF(card.left + kPaddingX * scale, 15.0f * scale, card.right - kPaddingX * scale, 28.0f * scale),

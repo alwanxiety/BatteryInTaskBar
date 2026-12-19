@@ -16,6 +16,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Locate release notes
+        id: release_notes
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $path = "docs/release-notes-$version.md"
+          if (-not (Test-Path -LiteralPath $path)) {
+            throw "Release notes not found: $path"
+          }
+          "path=$path" >> $env:GITHUB_OUTPUT
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -152,9 +165,7 @@ jobs:
         if: steps.signpath.outputs.configured == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
-          append_body: |
-            SmartScreen may warn when running the file — this is normal.
+          body_path: ${{ steps.release_notes.outputs.path }}
           files: |
             release/taskbar_mod.dll
             release/injector.exe

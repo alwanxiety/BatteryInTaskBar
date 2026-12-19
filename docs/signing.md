@@ -34,8 +34,8 @@ Project: BatteryInTaskBar
 Repository: https://github.com/<your-account>/BatteryInTaskBar
 License: MIT
 Language: C++ (CMake + Visual Studio 2022, Windows SDK 10)
-Artifacts: taskbar_mod.dll and injector.exe, built by GitHub Actions on
-windows-latest from a tagged release.
+Artifacts: taskbar_mod.dll, injector.exe and updater.exe, built by GitHub
+Actions on windows-latest from a tagged release.
 
 Description:
 BatteryInTaskBar is an open-source Windows 11 taskbar widget that displays the
@@ -74,7 +74,7 @@ After approval:
 5. Create an artifact configuration using
    [signpath-artifact-config.xml](signpath-artifact-config.xml), and mark it as
    the project's default configuration. It expects a ZIP with
-   `taskbar_mod.dll` and `injector.exe` at the root.
+   `taskbar_mod.dll`, `injector.exe` and `updater.exe` at the root.
 6. Create an API token for a user with submitter permissions in this project
    and policy.
 
@@ -114,10 +114,10 @@ git push origin v1.0.0
 The `release` workflow will:
 
 1. Check that the tag matches `APP_VERSION_STRING`.
-2. Build `taskbar_mod.dll` and `injector.exe` on `windows-latest`.
+2. Build `taskbar_mod.dll`, `injector.exe` and `updater.exe` on `windows-latest`.
 3. Pack them into a ZIP and upload it as a GitHub Actions artifact.
 4. Submit the build to SignPath via `signpath/github-action-submit-signing-request@v3`.
-5. Download the signed artifact and verify both signatures with
+5. Download the signed artifact and verify all three signatures with
    `Get-AuthenticodeSignature`.
 6. Attach the signed files, a ZIP and `SHA256SUMS.txt` to the GitHub Release.
 

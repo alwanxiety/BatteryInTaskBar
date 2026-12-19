@@ -6,6 +6,7 @@
 #include "core/TelemetryCache.h"
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <new>
 
 namespace {
@@ -17,6 +18,15 @@ constexpr int kPollDelaySteps = 40;
 constexpr int kPollIdleSteps = 300;
 constexpr int kFailuresBeforeSlow = 3;
 thread_local HANDLE g_pollStopEvent = nullptr;
+std::mutex g_windowGateMutex;
+HWND g_windowGateHandle = nullptr;
+
+void NotifyWindowTelemetry(HWND window) {
+    std::lock_guard<std::mutex> lock(g_windowGateMutex);
+    if (window && g_windowGateHandle == window) {
+        WidgetWindow::NotifyTelemetryChanged(window);
+    }
+}
 
 struct PollContext {
     HANDLE stopEvent = nullptr;
@@ -44,6 +54,10 @@ bool Application::Run() {
         return true;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(g_windowGateMutex);
+        g_windowGateHandle = m_window.Handle();
+    }
     AirPodsMonitor::Instance().Start();
 
     auto context = std::unique_ptr<PollContext>(new (std::nothrow) PollContext{});
@@ -92,7 +106,11 @@ bool Application::Stop() {
     TelemetryCache::SaveFromState();
     // Destroy сначала join'ит отчётный поток. Отчёт читает AirPodsMonitor,
     // поэтому останавливать AirPods нужно только после разрушения окна.
-    m_window.Destroy();
+    {
+        std::lock_guard<std::mutex> lock(g_windowGateMutex);
+        g_windowGateHandle = nullptr;
+        m_window.Destroy();
+    }
     const bool airPodsStopped = AirPodsMonitor::Instance().Stop();
     return pollingStopped && airPodsStopped;
 }
@@ -158,7 +176,7 @@ DWORD Application::PollingWorker(HANDLE stopEvent, HWND window) {
             if (ok) {
                 const auto before = state.GetTelemetry();
                 const std::uint64_t previous = state.LastSuccessUnixMs();
-                if (state.UpdateTelemetry(telemetry)) WidgetWindow::NotifyTelemetryChanged(window);
+                if (state.UpdateTelemetry(telemetry)) NotifyWindowTelemetry(window);
                 const auto after = state.GetTelemetry();
                 const std::uint64_t now = state.LastSuccessUnixMs();
 
@@ -180,7 +198,7 @@ DWORD Application::PollingWorker(HANDLE stopEvent, HWND window) {
                 }
             } else if (trace.deviceRemoved) {
                 state.ClearTelemetry();
-                WidgetWindow::NotifyTelemetryChanged(window);
+                NotifyWindowTelemetry(window);
                 TelemetryCache::SaveFromState();
             }
         }
