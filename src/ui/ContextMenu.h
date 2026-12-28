@@ -29,7 +29,7 @@ struct ContextMenuItem {
 // Показывает меню, растущее от прямоугольника виджета (anchorRect в экранных координатах).
 // Возвращает id выбранного пункта или 0, если меню закрыли без выбора.
 UINT ShowWin11Menu(HINSTANCE hInst, HWND owner, bool darkTheme, const RECT& anchorRect,
-                   const std::vector<ContextMenuItem>& items);
+                   const std::vector<ContextMenuItem>& items, bool matteTheme = false);
 
 /// Закрыть открытое меню (анимация закрытия), не разрушая окно владельца.
 /// Нужно, когда WM_CLOSE приходит, пока меню ещё показано: окно нельзя

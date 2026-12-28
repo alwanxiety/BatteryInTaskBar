@@ -1439,7 +1439,8 @@ void WidgetWindow::ShowContextMenu(HWND hwnd, HMODULE hInst) {
     }
     SetHoverTarget(0.0f);
 
-    const UINT chosen = ShowWin11Menu(hInst, hwnd, IsMenuDark(), rc, items);
+    const UINT chosen = ShowWin11Menu(hInst, hwnd, IsMenuDark(), rc, items,
+                                      CurrentTheme() == WidgetTheme::Glass);
 
     NotifyMenuClosed();
     POINT cursor{};

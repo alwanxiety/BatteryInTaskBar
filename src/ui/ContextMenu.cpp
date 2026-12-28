@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <memory>
 #include <utility>
@@ -77,6 +78,87 @@ D2D1_COLOR_F MakeColor(float r, float g, float b, float a = 1.0f) {
     return D2D1::ColorF(r, g, b, a);
 }
 
+bool PointInRoundedRect(float x, float y, float left, float top,
+                        float right, float bottom, float radius) {
+    if (x < left || x > right || y < top || y > bottom) return false;
+    const float px = std::clamp(x, left + radius, right - radius);
+    const float py = std::clamp(y, top + radius, bottom - radius);
+    const float dx = x - px;
+    const float dy = y - py;
+    return dx * dx + dy * dy <= radius * radius;
+}
+
+void BoxBlurHorizontal(const std::uint8_t* source, std::uint8_t* target,
+                       int width, int height, int radius) {
+    const int span = radius * 2 + 1;
+    for (int y = 0; y < height; ++y) {
+        const std::uint8_t* row = source + static_cast<std::size_t>(y) * width * 4;
+        std::uint8_t* out = target + static_cast<std::size_t>(y) * width * 4;
+        int sum[3] = {};
+        for (int k = -radius; k <= radius; ++k) {
+            const int x = std::clamp(k, 0, width - 1);
+            sum[0] += row[x * 4 + 0];
+            sum[1] += row[x * 4 + 1];
+            sum[2] += row[x * 4 + 2];
+        }
+        for (int x = 0; x < width; ++x) {
+            out[x * 4 + 0] = static_cast<std::uint8_t>(sum[0] / span);
+            out[x * 4 + 1] = static_cast<std::uint8_t>(sum[1] / span);
+            out[x * 4 + 2] = static_cast<std::uint8_t>(sum[2] / span);
+            out[x * 4 + 3] = 255;
+            const int oldX = std::clamp(x - radius, 0, width - 1);
+            const int newX = std::clamp(x + radius + 1, 0, width - 1);
+            sum[0] += row[newX * 4 + 0] - row[oldX * 4 + 0];
+            sum[1] += row[newX * 4 + 1] - row[oldX * 4 + 1];
+            sum[2] += row[newX * 4 + 2] - row[oldX * 4 + 2];
+        }
+    }
+}
+
+void BoxBlurVertical(const std::uint8_t* source, std::uint8_t* target,
+                     int width, int height, int radius) {
+    const int span = radius * 2 + 1;
+    for (int x = 0; x < width; ++x) {
+        int sum[3] = {};
+        for (int k = -radius; k <= radius; ++k) {
+            const int y = std::clamp(k, 0, height - 1);
+            const std::uint8_t* pixel =
+                source + (static_cast<std::size_t>(y) * width + x) * 4;
+            sum[0] += pixel[0];
+            sum[1] += pixel[1];
+            sum[2] += pixel[2];
+        }
+        for (int y = 0; y < height; ++y) {
+            std::uint8_t* out =
+                target + (static_cast<std::size_t>(y) * width + x) * 4;
+            out[0] = static_cast<std::uint8_t>(sum[0] / span);
+            out[1] = static_cast<std::uint8_t>(sum[1] / span);
+            out[2] = static_cast<std::uint8_t>(sum[2] / span);
+            out[3] = 255;
+            const int oldY = std::clamp(y - radius, 0, height - 1);
+            const int newY = std::clamp(y + radius + 1, 0, height - 1);
+            const std::uint8_t* oldPixel =
+                source + (static_cast<std::size_t>(oldY) * width + x) * 4;
+            const std::uint8_t* newPixel =
+                source + (static_cast<std::size_t>(newY) * width + x) * 4;
+            sum[0] += newPixel[0] - oldPixel[0];
+            sum[1] += newPixel[1] - oldPixel[1];
+            sum[2] += newPixel[2] - oldPixel[2];
+        }
+    }
+}
+
+void BlurBackdrop(std::vector<std::uint8_t>& pixels, int width, int height,
+                  int radius) {
+    if (radius <= 0 || width <= 0 || height <= 0) return;
+    std::vector<std::uint8_t> temp(pixels.size());
+    std::vector<std::uint8_t> work(pixels.size());
+    BoxBlurHorizontal(pixels.data(), temp.data(), width, height, radius);
+    BoxBlurVertical(temp.data(), work.data(), width, height, radius);
+    BoxBlurHorizontal(work.data(), temp.data(), width, height, radius);
+    BoxBlurVertical(temp.data(), pixels.data(), width, height, radius);
+}
+
 }  // namespace
 
 class Win11Menu {
@@ -86,6 +168,8 @@ public:
     ~Win11Menu();
 
     UINT Run();
+
+    void SetMatte(bool matte) noexcept { m_matte = matte; }
 
     // Подменю живёт внутри родительского меню: ввод приходит от родителя,
     // поэтому сама панель фокуса и захвата мыши не берёт.
@@ -143,6 +227,7 @@ private:
     HWND m_tooltip{ nullptr };
     std::wstring m_tooltipInstallText;
     bool m_dark;
+    bool m_matte{ false };
     bool m_submenuStyle{ false };  // панель — подменю (без захвата ввода)
     bool m_openLeft{ false };      // подменю раскрылось влево от пункта
     RECT m_anchor{};
@@ -197,6 +282,8 @@ private:
     int m_winY{ 0 };
     int m_winW{ 0 };
     int m_winH{ 0 };
+    ComPtr<ID2D1Bitmap> m_backdropBitmap;
+    bool m_backdropAttempted{ false };
 
     ComPtr<ID2D1Factory> m_d2dFactory;
     ComPtr<IDWriteFactory> m_dwrite;
@@ -472,6 +559,109 @@ bool Win11Menu::CreateRenderTarget() {
         return false;
     }
 
+    if (!m_backdropAttempted) {
+        m_backdropAttempted = true;
+        LARGE_INTEGER freq{};
+        LARGE_INTEGER start{};
+        LARGE_INTEGER end{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&start);
+        bool blurred = false;
+        if (m_winW > 0 && m_winH > 0) {
+            HDC screen = GetDC(nullptr);
+            if (screen) {
+                HDC captureDC = CreateCompatibleDC(screen);
+                if (captureDC) {
+                    BITMAPINFO captureBmi{};
+                    captureBmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    captureBmi.bmiHeader.biWidth = m_winW;
+                    captureBmi.bmiHeader.biHeight = -m_winH;
+                    captureBmi.bmiHeader.biPlanes = 1;
+                    captureBmi.bmiHeader.biBitCount = 32;
+                    captureBmi.bmiHeader.biCompression = BI_RGB;
+                    void* captured = nullptr;
+                    HBITMAP captureBitmap = CreateDIBSection(
+                        captureDC, &captureBmi, DIB_RGB_COLORS,
+                        &captured, nullptr, 0);
+                    if (captureBitmap && captured) {
+                        HGDIOBJ old = SelectObject(captureDC, captureBitmap);
+                        if (BitBlt(captureDC, 0, 0, m_winW, m_winH, screen,
+                                   m_winX, m_winY, SRCCOPY | CAPTUREBLT)) {
+                            std::vector<std::uint8_t> pixels(
+                                static_cast<std::size_t>(m_winW) * m_winH * 4);
+                            std::memcpy(pixels.data(), captured, pixels.size());
+                            for (std::size_t i = 3; i < pixels.size(); i += 4) {
+                                pixels[i] = 255;
+                            }
+                            const int radius = std::max(
+                                1, static_cast<int>(std::lround(16.0f * m_scale)));
+                            BlurBackdrop(pixels, m_winW, m_winH, radius);
+
+                            const float bodyLeft = kShadowPad * m_scale;
+                            const float bodyTop = kShadowPad * m_scale;
+                            const float bodyRight =
+                                (kShadowPad + m_contentW) * m_scale;
+                            const float bodyBottom =
+                                (kShadowPad + m_contentH) * m_scale;
+                            const float corner = kCornerRadius * m_scale;
+                            for (int y = 0; y < m_winH; ++y) {
+                                for (int x = 0; x < m_winW; ++x) {
+                                    if (!PointInRoundedRect(
+                                            x + 0.5f, y + 0.5f,
+                                            bodyLeft, bodyTop, bodyRight,
+                                            bodyBottom, corner)) {
+                                        const std::size_t index =
+                                            (static_cast<std::size_t>(y) * m_winW + x) * 4;
+                                        pixels[index + 0] = 0;
+                                        pixels[index + 1] = 0;
+                                        pixels[index + 2] = 0;
+                                        pixels[index + 3] = 0;
+                                    }
+                                }
+                            }
+
+                            const D2D1_BITMAP_PROPERTIES bitmapProps =
+                                D2D1::BitmapProperties(
+                                    D2D1::PixelFormat(
+                                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                                        D2D1_ALPHA_MODE_PREMULTIPLIED),
+                                    static_cast<float>(m_dpi),
+                                    static_cast<float>(m_dpi));
+                            blurred = SUCCEEDED(m_renderTarget->CreateBitmap(
+                                D2D1::SizeU(static_cast<UINT32>(m_winW),
+                                            static_cast<UINT32>(m_winH)),
+                                pixels.data(),
+                                static_cast<UINT32>(m_winW * 4),
+                                &bitmapProps,
+                                m_backdropBitmap.GetAddressOf()));
+                        }
+                        SelectObject(captureDC, old);
+                    }
+                    if (captureBitmap) DeleteObject(captureBitmap);
+                    DeleteDC(captureDC);
+                }
+                ReleaseDC(nullptr, screen);
+            }
+        }
+        QueryPerformanceCounter(&end);
+        const double elapsedMs =
+            freq.QuadPart > 0
+                ? 1000.0 * static_cast<double>(end.QuadPart - start.QuadPart) /
+                      static_cast<double>(freq.QuadPart)
+                : 0.0;
+        if (blurred && elapsedMs > 20.0) {
+            m_backdropBitmap.Reset();
+            blurred = false;
+            Diag::Log(L"menu: backdrop blur disabled, %.2f ms", elapsedMs);
+        } else if (!blurred) {
+            m_backdropBitmap.Reset();
+            Diag::Log(L"menu: backdrop unavailable, %.2f ms", elapsedMs);
+        } else {
+            Diag::Log(L"menu: backdrop blur %.2f ms (%dx%d)",
+                      elapsedMs, m_winW, m_winH);
+        }
+    }
+
     // Первый кадр рисуем до показа окна, чтобы не мигнуть пустым прямоугольником.
     Render();
     ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
@@ -504,6 +694,7 @@ void Win11Menu::Cleanup() {
         m_oldBitmap = nullptr;
     }
     m_renderTarget.Reset();
+    m_backdropBitmap.Reset();
     m_brush.Reset();
     m_roundStroke.Reset();
     m_layouts.clear();
@@ -923,6 +1114,7 @@ void Win11Menu::OpenSubmenu(int index) {
 
     auto submenu = std::make_unique<Win11Menu>(m_hInst, m_owner, m_dark, row,
                                                m_items[index].submenu, true);
+    submenu->SetMatte(m_matte);
     if (!submenu->Init()) {
         submenu->Cleanup();
         return;
@@ -1032,8 +1224,24 @@ void Win11Menu::DrawBody() {
 
     const D2D1_ROUNDED_RECT body = D2D1::RoundedRect(
         D2D1::RectF(left, top, right, bottom), kCornerRadius, kCornerRadius);
-    m_brush->SetColor(m_dark ? MakeColor(0.173f, 0.173f, 0.173f)
-                             : MakeColor(0.976f, 0.976f, 0.976f));
+    if (m_backdropBitmap) {
+        const D2D1_RECT_F backdropRect = D2D1::RectF(
+            0.0f, 0.0f,
+            static_cast<float>(m_winW) / m_scale,
+            static_cast<float>(m_winH) / m_scale);
+        m_renderTarget->DrawBitmap(m_backdropBitmap.Get(), backdropRect, 1.0f,
+                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        if (!m_dark) {
+            m_brush->SetColor(MakeColor(0.976f, 0.976f, 0.976f, 0.84f));
+        } else if (m_matte) {
+            m_brush->SetColor(MakeColor(0.173f, 0.173f, 0.173f, 0.84f));
+        } else {
+            m_brush->SetColor(MakeColor(0.14f, 0.14f, 0.16f, 0.86f));
+        }
+    } else {
+        m_brush->SetColor(m_dark ? MakeColor(0.173f, 0.173f, 0.173f)
+                                 : MakeColor(0.976f, 0.976f, 0.976f));
+    }
     m_renderTarget->FillRoundedRectangle(body, m_brush.Get());
 
     m_brush->SetColor(m_dark ? MakeColor(1.0f, 1.0f, 1.0f, 0.08f)
@@ -1531,8 +1739,9 @@ LRESULT Win11Menu::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 }
 
 UINT ShowWin11Menu(HINSTANCE hInst, HWND owner, bool darkTheme, const RECT& anchorRect,
-                   const std::vector<ContextMenuItem>& items) {
+                   const std::vector<ContextMenuItem>& items, bool matteTheme) {
     if (items.empty()) return 0;
     Win11Menu menu(hInst, owner, darkTheme, anchorRect, items);
+    menu.SetMatte(matteTheme);
     return menu.Run();
 }

@@ -599,7 +599,8 @@ void HeadsetTile::ShowContextMenu() {
     // Пока меню открыто, владелец не должен двигать плитки: меню привязано
     // к позиции окна.
     m_owner.SetMenuOpen(true);
-    const UINT chosen = ShowWin11Menu(m_hInst, m_hwnd, m_owner.MenuDark(), rc, items);
+    const UINT chosen = ShowWin11Menu(m_hInst, m_hwnd, m_owner.MenuDark(), rc, items,
+                                      m_owner.CurrentTheme() == WidgetTheme::Glass);
     m_owner.NotifyMenuClosed();
 
     POINT cursor{};
