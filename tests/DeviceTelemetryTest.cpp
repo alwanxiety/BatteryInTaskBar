@@ -1,4 +1,5 @@
 #include "core/AppState.h"
+#include "core/Season.h"
 #include "hid/LogitechProtocol.h"
 
 #include <array>
@@ -114,5 +115,10 @@ int main() {
     const auto voltageOnly = LogitechProtocol::DiscoverBattery(probeVoltageOnly, false);
     Check(voltageOnly && voltageOnly->feature == BatteryFeature::Voltage,
           "genuine voltage-only devices still work");
+
+    Check(Winter::IsMonth(12) && Winter::IsMonth(1) && Winter::IsMonth(2),
+          "winter season includes December, January and February");
+    Check(!Winter::IsMonth(11) && !Winter::IsMonth(3),
+          "winter season starts on December 1 and ends after February");
     return failures == 0 ? 0 : 1;
 }

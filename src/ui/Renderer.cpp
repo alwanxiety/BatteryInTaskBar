@@ -1,7 +1,9 @@
 #include "ui/Renderer.h"
+#include "core/Localization.h"
+#include "core/Season.h"
+#include "ui/WinterDecor.h"
 #include <algorithm>
 #include <cmath>
-#include "core/Localization.h"
 
 namespace {
 constexpr float kBaseTileHeight = 38.0f;  // высота плитки в DIP, относительно неё считается масштаб
@@ -206,6 +208,7 @@ void Renderer::DrawMouseCard(const D2D1_RECT_F& card, const DeviceTelemetry& tel
                              float pulseAmount) {
     const float radius = kTileRadius * scale;
     const D2D1_ROUNDED_RECT tileRect = D2D1::RoundedRect(card, radius, radius);
+    const bool winter = Winter::IsActive();
 
     const bool hasData = telemetry.hasData;
     // Заряд показываем всегда, как только он хоть раз был получен: беспроводная мышь
@@ -247,6 +250,10 @@ void Renderer::DrawMouseCard(const D2D1_RECT_F& card, const DeviceTelemetry& tel
         m_brushGlow->SetColor(D2D1::ColorF(
             1.0f, 0.20f, 0.20f, (0.30f + 0.40f * pulseAlpha) * glowAmount));
         m_renderTarget->DrawRoundedRectangle(tileRect, m_brushGlow.Get(), 1.5f * scale);
+    }
+    if (winter) {
+        WinterDecor::DrawSnowCap(m_renderTarget.Get(), m_brushGlow.Get(),
+                                 card.left, card.right, card.top, scale, dark);
     }
 
     // Устройство могло не сообщить модель — тогда показываем нейтральную подпись
@@ -305,7 +312,14 @@ void Renderer::DrawMouseCard(const D2D1_RECT_F& card, const DeviceTelemetry& tel
         const float fillRadius = halfFill < barRadius ? halfFill : barRadius;
         D2D1_ROUNDED_RECT fillBar = D2D1::RoundedRect(
             D2D1::RectF(barLeft, barTop, barLeft + fillLength, barBottom), fillRadius, fillRadius);
-        if (telemetry.isCharging) {
+        if (winter) {
+            if (level <= 15 && !telemetry.isCharging) {
+                SetBarColor(m_brushBarFill.Get(), level, pulseAlpha);
+            } else {
+                const float bright = telemetry.isCharging ? (0.78f + 0.22f * pulseAlpha) : 1.0f;
+                m_brushBarFill->SetColor(D2D1::ColorF(0.62f * bright, 0.86f * bright, 1.0f, 1.0f));
+            }
+        } else if (telemetry.isCharging) {
             // Голубой акцент Windows 11 (#4CC2FF) с мягким дыханием.
             const float bright = 0.78f + 0.22f * pulseAlpha;
             m_brushBarFill->SetColor(D2D1::ColorF(0.30f * bright, 0.76f * bright, 1.0f, 1.0f));
@@ -313,6 +327,23 @@ void Renderer::DrawMouseCard(const D2D1_RECT_F& card, const DeviceTelemetry& tel
             SetBarColor(m_brushBarFill.Get(), level, pulseAlpha);
         }
         m_renderTarget->FillRoundedRectangle(fillBar, m_brushBarFill.Get());
+        if (winter && fillLength > 4.0f * scale) {
+            const float shineTop = barTop + 0.45f * scale;
+            const float shineBottom = shineTop + 0.9f * scale;
+            m_brushGlow->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f));
+            const D2D1_ROUNDED_RECT shine = D2D1::RoundedRect(
+                D2D1::RectF(barLeft + 0.8f * scale, shineTop,
+                            barLeft + fillLength - 0.8f * scale, shineBottom),
+                0.45f * scale, 0.45f * scale);
+            m_renderTarget->FillRoundedRectangle(shine, m_brushGlow.Get());
+            for (int i = 0; i < 3; ++i) {
+                const float fx = barLeft + fillLength * (0.2f + 0.25f * static_cast<float>(i));
+                const float fy = barTop + (i % 2 ? 2.15f : 1.70f) * scale;
+                m_renderTarget->FillEllipse(
+                    D2D1::Ellipse(D2D1::Point2F(fx, fy), 0.55f * scale, 0.55f * scale),
+                    m_brushGlow.Get());
+            }
+        }
     }
 
     // Маленькая неподвижная точка в правом верхнем углу: «есть обновление».
@@ -334,6 +365,7 @@ void Renderer::DrawHeadsetCard(const D2D1_RECT_F& card, const AirPodsTelemetry& 
 
     const int level = HeadsetAverage(airPods);
     const bool hasLevel = level >= 0;
+    const bool winter = Winter::IsActive();
 
     m_brushBg->SetStartPoint(D2D1::Point2F(0.0f, 0.0f));
     m_brushBg->SetEndPoint(D2D1::Point2F(0.0f, card.bottom));
@@ -364,6 +396,10 @@ void Renderer::DrawHeadsetCard(const D2D1_RECT_F& card, const AirPodsTelemetry& 
         m_brushGlow->SetColor(D2D1::ColorF(
             1.0f, 0.20f, 0.20f, (0.30f + 0.40f * pulseAlpha) * glowAmount));
         m_renderTarget->DrawRoundedRectangle(tileRect, m_brushGlow.Get(), 1.5f * scale);
+    }
+    if (winter) {
+        WinterDecor::DrawSnowCap(m_renderTarget.Get(), m_brushGlow.Get(),
+                                 card.left, card.right, card.top, scale, dark);
     }
 
     const std::wstring name = airPods.deviceName.empty() ? std::wstring(L10n::Get(Str::HeadsetName))
@@ -403,8 +439,29 @@ void Renderer::DrawHeadsetCard(const D2D1_RECT_F& card, const AirPodsTelemetry& 
         const float fillRadius = halfFill < barRadius ? halfFill : barRadius;
         D2D1_ROUNDED_RECT fillBar = D2D1::RoundedRect(
             D2D1::RectF(barLeft, barTop, barLeft + fillLength, barBottom), fillRadius, fillRadius);
-        SetBarColor(m_brushBarFill.Get(), level, pulseAlpha);
+        if (winter && level > 15) {
+            m_brushBarFill->SetColor(D2D1::ColorF(0.62f, 0.86f, 1.0f, 1.0f));
+        } else {
+            SetBarColor(m_brushBarFill.Get(), level, pulseAlpha);
+        }
         m_renderTarget->FillRoundedRectangle(fillBar, m_brushBarFill.Get());
+        if (winter && fillLength > 4.0f * scale) {
+            const float shineTop = barTop + 0.45f * scale;
+            const float shineBottom = shineTop + 0.9f * scale;
+            m_brushGlow->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f));
+            const D2D1_ROUNDED_RECT shine = D2D1::RoundedRect(
+                D2D1::RectF(barLeft + 0.8f * scale, shineTop,
+                            barLeft + fillLength - 0.8f * scale, shineBottom),
+                0.45f * scale, 0.45f * scale);
+            m_renderTarget->FillRoundedRectangle(shine, m_brushGlow.Get());
+            for (int i = 0; i < 3; ++i) {
+                const float fx = barLeft + fillLength * (0.2f + 0.25f * static_cast<float>(i));
+                const float fy = barTop + (i % 2 ? 2.15f : 1.70f) * scale;
+                m_renderTarget->FillEllipse(
+                    D2D1::Ellipse(D2D1::Point2F(fx, fy), 0.55f * scale, 0.55f * scale),
+                    m_brushGlow.Get());
+            }
+        }
     }
 }
 

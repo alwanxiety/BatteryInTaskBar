@@ -157,14 +157,15 @@ private:
     std::uint64_t m_headsetHiddenSinceUnixMs{ 0 };  // данные старше этого момента не считаем свежими
     AirPodsTelemetry m_lastAirPods;         // для точечной перерисовки без мигания
 
-    // Анимация пульсации: включаем при смене состояния и гасим через минуту,
-    // чтобы заряжающаяся мышка не крутила 30 кадров в секунду сутками.
+    // Анимация пульсации: включаем при смене состояния и гасим через 15 секунд,
+    // а при сохраняющемся низком заряде повторяем раз в час.
     bool m_lastNeedAnim{ false };
     bool m_paintedMouseCharging{ false };
     bool m_paintedMouseLastKnown{ false };
     bool m_paintedMouseLevelStale{ false };
     bool m_headsetAnimNeeded{ false };
     ULONGLONG m_animDeadline{ 0 };
+    ULONGLONG m_nextPulseAt{ 0 };  // следующий повтор пульсации низкого заряда
 
     // Отчёт диагностики собирается в фоновом потоке: HID-дамп и PnP-опрос
     // занимают секунды и не должны вешать оболочку.

@@ -6,7 +6,9 @@
 #include "ui/ContextMenu.h"
 #include "core/Diagnostics.h"
 #include "core/Localization.h"
+#include "core/Season.h"
 #include "core/UpdateState.h"
+#include "ui/WinterDecor.h"
 #include <commctrl.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -32,6 +34,8 @@ constexpr UINT_PTR kTimerFrame = 201;
 // Период кадров анимации. WM_TIMER квантуется по ~15.6 мс (и это заметно рвано),
 // поэтому кадры ведёт высокоточный waitable-таймер, а WM_TIMER остаётся запасным.
 constexpr DWORD kFramePeriodMs = 7;
+// Снежинки в меню двигаются реже остальных анимаций — 30 fps достаточно.
+constexpr DWORD kSnowFramePeriodMs = 33;
 
 // Скрытая команда: столько кликов по названию устройства собирают отчёт.
 constexpr int kReportClickCount = 5;
@@ -763,24 +767,29 @@ UINT Win11Menu::Run() {
         }
         return false;
     };
-    auto armTimer = [&](bool arm) {
+    auto armTimer = [&](DWORD periodMs) {
         if (!frameTimer) return;
-        if (arm) {
+        if (periodMs > 0) {
             LARGE_INTEGER due{};
-            due.QuadPart = -static_cast<LONGLONG>(kFramePeriodMs) * 10000LL;
-            SetWaitableTimer(frameTimer, &due, static_cast<LONG>(kFramePeriodMs), nullptr,
+            due.QuadPart = -static_cast<LONGLONG>(periodMs) * 10000LL;
+            SetWaitableTimer(frameTimer, &due, static_cast<LONG>(periodMs), nullptr,
                              nullptr, FALSE);
         } else {
             CancelWaitableTimer(frameTimer);
         }
     };
-    bool timerArmed = frameTimer != nullptr;
+    DWORD timerPeriod = frameTimer ? kFramePeriodMs : 0;
 
     while (!m_done) {
-        const bool wantFrames = !frameTimer || needsFrames();
-        if (frameTimer && wantFrames != timerArmed) {
-            armTimer(wantFrames);
-            timerArmed = wantFrames;
+        DWORD desiredPeriod = 0;
+        if (!frameTimer || needsFrames()) {
+            desiredPeriod = kFramePeriodMs;
+        } else if (Winter::IsActive()) {
+            desiredPeriod = kSnowFramePeriodMs;
+        }
+        if (frameTimer && desiredPeriod != timerPeriod) {
+            armTimer(desiredPeriod);
+            timerPeriod = desiredPeriod;
         }
         const DWORD wait = MsgWaitForMultipleObjects(frameTimer ? 1 : 0, &frameTimer, FALSE,
                                                      INFINITE, QS_ALLINPUT);
@@ -856,6 +865,13 @@ void Win11Menu::Render() {
     m_renderTarget->SetTransform(transform);
 
     DrawBody();
+    if (Winter::IsActive()) {
+        const float snowTime = static_cast<float>(GetTickCount64() % 60000ULL) / 1000.0f;
+        WinterDecor::DrawSnowfall(
+            m_renderTarget.Get(), m_brush.Get(),
+            D2D1::RectF(kShadowPad, kShadowPad, kShadowPad + m_contentW, kShadowPad + m_contentH),
+            1.0f, snowTime, m_dark);
+    }
     DrawItems();
 
     m_renderTarget->EndDraw();
@@ -997,6 +1013,7 @@ void Win11Menu::Tick() {
     }
     m_escapeDown = escapeDown;
 
+    if (Winter::IsActive()) needsPaint = true;
     if (needsPaint) Render();
 }
 

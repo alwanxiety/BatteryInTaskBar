@@ -62,6 +62,8 @@ constexpr int kSnapDurationMs = 140;
 // заряжающаяся мышка рисует 30 кадров в секунду часами и будит GPU Explorer'а.
 constexpr ULONGLONG kPulseWindowMs = 15 * 1000;
 constexpr ULONGLONG kPulseFadeMs = 1500;
+// Повторный сигнал низкого заряда, если заряд так и не вырос.
+constexpr ULONGLONG kPulseRepeatMs = 60ULL * 60ULL * 1000ULL;
 
 enum ZBID : DWORD {
     ZBID_IMMERSIVE_NOTIFICATION = 4,
@@ -905,17 +907,34 @@ void WidgetWindow::RefreshAnimationState() {
         mouseFresh && (telemetry.isCharging ||
                        (telemetry.hasData && telemetry.batteryLevel >= 0 &&
                         telemetry.batteryLevel <= 15));
-    const bool needAnim = visible && (mouseLowOrCharging || podsLow);
+    // Если данных давно нет (сон, пауза опроса в fullscreen), это не значит,
+    // что заряд вырос. Сохраняем последнее известное состояние, пока свежие
+    // данные не подтвердят обратное.
+    const bool podsRelevant = m_headset.IsVisible();
+    const bool mouseKnown = mouseFresh;
+    const bool podsKnown = !podsRelevant || podsFresh;
+    const bool measuredLow = mouseLowOrCharging || podsLow;
+    const bool lowSignal = (mouseKnown && podsKnown)
+        ? measuredLow
+        : (measuredLow || m_lastNeedAnim);
+    const bool needAnim = visible && lowSignal;
 
     // Пульсация — визуальный сигнал о смене состояния, а не вечный источник
     // 30 кадров в секунду. 15 секунд пульсируем, затем плавно гасим амплитуду
-    // до спокойного статичного свечения.
+    // до спокойного статичного свечения. Факт показа запоминаем отдельно от
+    // видимости: выход из полноэкранного режима не должен запускать его заново.
     const ULONGLONG now = GetTickCount64();
-    if (needAnim && !m_lastNeedAnim) {
+    if (!lowSignal) {
+        m_nextPulseAt = 0;
+    } else if (!m_lastNeedAnim) {
+        m_nextPulseAt = now;
+    }
+    m_lastNeedAnim = lowSignal;
+    if (lowSignal && needAnim && m_nextPulseAt != 0 && now >= m_nextPulseAt) {
         m_animDeadline = now + kPulseWindowMs;
         m_pulseAmount = 1.0f;
+        m_nextPulseAt = now + kPulseRepeatMs;
     }
-    m_lastNeedAnim = needAnim;
     UpdatePulseAmount(now);
     const bool pulsing = needAnim && now < m_animDeadline + kPulseFadeMs;
 
